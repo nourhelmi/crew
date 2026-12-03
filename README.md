@@ -366,6 +366,17 @@ whose lead chooses how much to do directly. Select the project, host and model, 
 the task. The conversation stays with that root. Public assistant messages, tool activity,
 supported approvals and questions appear alongside the team's delegation tree.
 
+The page has two views of the same work:
+
+- **Canvas.** You are on the left and every root is a lane flowing right into its leads and
+  members. Links flow forward where an agent is working and back toward you where one is
+  waiting. Selecting a root opens its conversation; selecting a member opens its output,
+  mission, result and mail. "Only what needs me" folds lanes with nothing waiting.
+- **Queue.** Every pending approval and question across all open roots, plus failed, blocked,
+  stalled or disconnected members, in one list you clear in order. Requests are answered in
+  place. `J` and `K` move through it. Accepting a submitted result stays the root's call, so
+  results are not queued.
+
 | Action | Codex root | Claude root |
 | --- | --- | --- |
 | Message while idle | Starts a turn | Starts a turn |

@@ -125,6 +125,11 @@ test('both managed providers retain child identity and policy; exact native answ
     const interrupted = await f.controller.action(f.id, { requestId: 'root-interrupt', action: 'interrupt', revision: root.revision });
     assert.equal(interrupted.command.state, 'delivered'); assert.equal(interrupted.session.state, 'interrupted');
     assert.equal(f.controller.team(f.id)!.pendingRequests.length, 2);
+    // One queue across roots: both member requests are answerable without selecting the session.
+    const queue = f.controller.update().queue;
+    assert.deepEqual(queue.map(q => [q.sessionId, q.runId]).sort(), [[f.id, claude.id], [f.id, codex.id]].sort());
+    const queued = queue.find(q => q.runId === codex.id)!;
+    assert.equal(queued.request.id, codexRequest.id); assert.equal(queued.host, 'codex'); assert.ok(queued.title);
     const answer = { requestId: 'codex-answer', pendingRequestId: codexRequest.id, option: 'decline' };
     const response = await f.post(`/api/console/sessions/${f.id}/children/${codex.id}/answers`, answer);
     assert.equal(response.status, 200); assert.equal(((await response.json()) as ConsoleChildMutation).command.state, 'delivered');

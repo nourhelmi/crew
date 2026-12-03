@@ -1,5 +1,6 @@
 // @ts-check
 import { renderProse, prettyOutput } from './stream-format.js';
+import { buildQueue, edgePath, layoutFlow, sortQueue } from './flow-layout.js';
 /** @typedef {import('../src/dashboard-observe.ts').DashboardSnapshot} Snapshot */
 /** @typedef {import('../src/dashboard-observe.ts').DashboardNode} Node */
 /** @typedef {import('../src/dashboard-observe.ts').DashboardDetail} Detail */
@@ -10,12 +11,17 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;',
 let snapshot = { nodes: [], workstreams: [], warnings: [] };
 /** @type {Detail | null} */
 let detail = null;
-const state = { stream: '', node: '', session: '', tab: ['output','activity','packet','result','messages'].includes(new URLSearchParams(location.search).get('view')) ? new URLSearchParams(location.search).get('view') : 'output', expanded: false, follow: true, query: '', conversationFollow: true, rawOutput: false };
+const state = { stream: '', node: '', session: '', tab: ['output','activity','packet','result','messages'].includes(new URLSearchParams(location.search).get('view')) ? new URLSearchParams(location.search).get('view') : 'output', expanded: false, follow: true, query: '', conversationFollow: true, rawOutput: false, mode: 'canvas', focus: true, open: {}, panel: 'talk', order: 'urgency', entry: '' };
 let events;
 let detailHash = '';
 let snapshotHash = '';
 let wanted = new URLSearchParams(location.search).get('run') || '';
 let requestToReview = null;
+/** @type {import('../src/console-types.ts').ConsoleQueueItem[]} */
+let queueItems = [];
+/** @type {import('./flow-layout.js').QueueEntry[]} */
+let queueEntries = [];
+const asked = id => queueEntries.some(e => e.nodeId === id && e.request);
 
 const node = () => snapshot.nodes.find(n => n.id === state.node);
 const group = () => snapshot.workstreams.find(w => w.id === state.stream);
@@ -28,8 +34,8 @@ const elapsed = at => {
   return m < 1 ? 'Just now' : m < 60 ? `${m}m ago` : m < 1440 ? `${Math.floor(m/60)}h ago` : `${Math.floor(m/1440)}d ago`;
 };
 const time = at => at && Number.isFinite(Date.parse(at)) ? new Date(at).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'}) : '';
-const status = n => team?.children.find(c=>c.runId===n.id)?.pendingRequests ? 'Needs your answer' : n.consoleState ? ({starting:'Starting',running:'Running',idle:'Idle',waiting:'Needs your answer',interrupted:'Interrupted',disconnected:'Disconnected',failed:'Failed',closed:'Closed'}[n.consoleState] || n.consoleState) : n.waitingSince ? 'Needs attention' : ({idle:n.assignment?.status === 'accepted' ? 'Idle · accepted' : n.assignment?.status === 'submitted' ? 'Idle · submitted' : 'Retained idle',running:'Running',done:'Result ready',blocked:'Blocked',failed:'Failed',stalled:'Stalled',stopped:'Stopped',untracked:'Root session'}[n.state] || n.state);
-const attention = n => team?.children.find(c=>c.runId===n.id)?.pendingRequests || n.waitingSince || ['blocked','failed','stalled'].includes(n.state);
+const status = n => asked(n.id) || team?.children.find(c=>c.runId===n.id)?.pendingRequests ? 'Needs your answer' : n.consoleState ? ({starting:'Starting',running:'Running',idle:'Idle',waiting:'Needs your answer',interrupted:'Interrupted',disconnected:'Disconnected',failed:'Failed',closed:'Closed'}[n.consoleState] || n.consoleState) : n.waitingSince ? 'Needs attention' : ({idle:n.assignment?.status === 'accepted' ? 'Idle · accepted' : n.assignment?.status === 'submitted' ? 'Idle · submitted' : 'Retained idle',running:'Running',done:'Result ready',blocked:'Blocked',failed:'Failed',stalled:'Stalled',stopped:'Stopped',untracked:'Root session'}[n.state] || n.state);
+const attention = n => asked(n.id) || team?.children.find(c=>c.runId===n.id)?.pendingRequests || n.waitingSince || ['blocked','failed','stalled'].includes(n.state);
 const badge = n => `<span class="cw-status ${attention(n) ? 'attention' : n.state === 'running' ? '' : 'waiting'}"><span class="cw-dot"></span>${esc(status(n))}</span>`;
 const host = n => `<span class="cw-host ${n.host==='claude' ? 'claude' : ''}" aria-label="${esc(hostName(n.host))}">${n.host==='claude' ? '✳' : n.host==='codex' ? '›_' : 'o'}</span>`;
 
@@ -55,6 +61,7 @@ function connect() {
       const update = JSON.parse(event.data);
       const nextHash = JSON.stringify(update.snapshot);
       snapshot = update.snapshot;
+      queueItems = update.console?.queue || [];
       if (update.console && bootstrap) {
         bootstrap.sessions = update.console.sessions;
         const oldTeam=JSON.stringify(team);
@@ -78,6 +85,7 @@ function connect() {
       const nextDetail = update.detail && update.detail.id === state.node ? update.detail : null;
       const hash = JSON.stringify(nextDetail);
       if (hash !== detailHash) { detailHash = hash; detail = nextDetail; renderDetail(); }
+      refreshQueue(); renderFlow(); renderQueue();
       el('observed').textContent = 'Refreshed ' + new Date().toLocaleTimeString();
     } catch { setConnection(false, 'Could not read update'); }
   });
@@ -86,7 +94,7 @@ function connect() {
 function select(id, requestId) {
   const n = snapshot.nodes.find(n=>n.id===id);
   if(!n)return;
-  state.node=n.id;state.stream=n.workstreamId;
+  state.node=n.id;state.stream=n.workstreamId;state.panel=n.role==='root'&&selectedSession()?.rootNodeId===n.id?'talk':'inspect';
   requestToReview=requestId?{sessionId:state.session,runId:id,requestId}:null;
   detail=null;childDetail=null;detailHash='';snapshotHash='';childLoad++;
   const url=new URL(location.href);url.searchParams.set('run',id);history.replaceState(null,'',url);
@@ -100,18 +108,17 @@ function renderStreams() {
   el('workstreams').innerHTML=groups.length ? groups.map(w=>`<button type="button" class="cw-stream" data-stream="${esc(w.id)}" aria-pressed="${w.id===state.stream}"><span class="cw-stream-name">${esc(w.name)}</span><span class="cw-stream-meta ${w.attention?'cw-attn':''}"><span class="cw-dot"></span>${w.attention ? `${w.attention} need attention` : w.running ? `${w.running} recorded running` : `${w.runs} runs`} · ${esc(elapsed(w.updatedAt))}</span></button>`).join('') : '<p class="cw-sidebar-note">No matching workstreams.</p>';
 }
 
-function nodeCard(n) {
+function nodeSummary(n) {
   const children=snapshot.nodes.filter(c=>c.parentId===n.id).length;
   const member=team?.children.find(c=>c.runId===n.id);
-  const summary=n.role==='root' ? `${children} direct ${children===1?'member':'members'} · ${hostName(n.host)}` : n.status || `${hostName(n.host)} · ${member?.managed?'Managed console connection':n.launcher==='herdr'?'Herdr pane':n.launcher==='bg'?'Background session':'Captured process'}`;
-  return `<button type="button" class="cw-node" data-node="${esc(n.id)}" aria-pressed="${state.node===n.id}" aria-label="${esc(n.name)}, ${esc(status(n))}"><span class="cw-node-head">${host(n)}<span class="cw-role">${esc(roleName(n))}</span>${badge(n)}</span><span class="cw-node-title">${esc(n.name)}</span><span class="cw-node-summary">${esc(summary)}</span><span class="cw-node-foot"><span>${esc(n.model || hostName(n.host))}</span><span>${esc(elapsed(n.updatedAt))}</span></span></button>`;
+  return n.role==='root' ? `${roleName(n)} · ${children} direct ${children===1?'member':'members'} · ${hostName(n.host)}` : n.status || `${hostName(n.host)} · ${member?.managed || n.consoleState?'Managed console connection':n.launcher==='herdr'?'Herdr pane':n.launcher==='bg'?'Background session':'Captured process'}`;
 }
 
 function renderSnapshot() {
   const active=document.activeElement;
   const focusedNode=active?.getAttribute('data-node');
   const focusedStream=active?.getAttribute('data-stream');
-  renderStreams();renderSessions();
+  renderStreams();renderSessions();refreshQueue();renderFlow();renderQueue();renderPanel();
   const w=group(), n=node();
   el('warnings').hidden=!snapshot.warnings.length;
   el('warnings').textContent=snapshot.warnings.join(' ');
@@ -119,7 +126,7 @@ function renderSnapshot() {
     el('stream-title').textContent='No Crew workstreams yet';
     el('stream-subtitle').textContent='Delegations appear here when the root creates them.';
     el('attention').textContent='Waiting for local Crew records.';
-    el('map').innerHTML='';el('inspect-head').innerHTML='<h3>No member selected</h3>';el('details').innerHTML='<p class="cw-subtitle">The team’s work will appear here.</p>';return;
+    el('inspect-head').innerHTML='<h3>No member selected</h3>';el('details').innerHTML='<p class="cw-subtitle">The team’s work will appear here.</p>';return;
   }
   el('project').textContent=w.project+' / workstream';
   el('stream-title').textContent=w.name;
@@ -132,18 +139,6 @@ function renderSnapshot() {
   const attentionLabel=attentionMember?.managed ? (attentionMember.pendingRequests?'Needs your answer here':status(needs[0])) : needs[0]?.waitingSince ? 'Needs attention in its host' : needs[0] ? status(needs[0]) : '';
   el('attention').classList.toggle('cw-clear',!needs.length);
   el('attention').innerHTML=needs.length ? `<span class="cw-attention-copy"><strong>${esc(needs[0].name)}</strong> · ${esc(attentionLabel)}${needs.length>1 ? ` · ${needs.length-1} more` : ''}</span><button type="button" data-node="${esc(needs[0].id)}">Inspect agent ↗</button>` : '<span class="cw-attention-copy">No recorded blockers. Select a member to inspect its work.</span>';
-  const list=snapshot.nodes.filter(n=>n.workstreamId===w.id);
-  const rendered=new Set();
-  function tree(n) {
-    if(rendered.has(n.id))return '';
-    rendered.add(n.id);
-    const children=list.filter(c=>c.parentId===n.id && !rendered.has(c.id));
-    return nodeCard(n)+(children.length?`<div class="cw-children">${children.map(c=>`<div class="cw-child">${tree(c)}</div>`).join('')}</div>`:'');
-  }
-  const first=list.find(n=>n.id===w.id);
-  let map=first?tree(first):'';
-  for(const orphan of list)if(!rendered.has(orphan.id))map+=tree(orphan);
-  el('map').innerHTML=map;
   if(n)el('inspect-head').innerHTML=`<div class="cw-inspect-top">${host(n)}<span class="cw-role">${esc(roleName(n))}</span>${badge(n)}</div><h2>${esc(n.name)}</h2><p class="cw-model">${esc(n.model || hostName(n.host))}${n.effort?' · '+esc(n.effort)+' effort':''}</p><p class="cw-run-id">${esc(n.id)}${n.checks?' · reviews '+esc(n.checks):''}</p>`;
   if(focusedNode || focusedStream) [...root.querySelectorAll('button')].find(b=>focusedNode?b.dataset.node===focusedNode:b.dataset.stream===focusedStream)?.focus({preventScroll:true});
 }
@@ -162,6 +157,7 @@ function renderDetail() {
     const output=el('member-output'); if(output && state.follow)output.scrollTop=output.scrollHeight;
   }
   inspectorSelection = signature;
+  renderQueueEvidence();
 }
 
 function renderDetailContent() {
@@ -219,7 +215,7 @@ function renderDetailContent() {
 
 root.addEventListener('click',event=>{
   const b=event.target.closest('button');if(!b)return;
-  if(b.dataset.node){select(b.dataset.node,b.dataset.reviewRequest);return;}
+  if(b.dataset.node){pickNode(b.dataset.node,b.dataset.reviewRequest);return;}
   if(b.dataset.stream){
     state.session='';consoleDetail=null;team=null;childDetail=null;renderTeamRequests();renderMemberControls();updateSelectionUrl();renderSession();
     state.expanded=false;
@@ -263,6 +259,8 @@ const drafts = new Map();
 const pending = new Map();
 try { for (const item of JSON.parse(storage.get('pending', '[]'))) if (item?.body?.requestId && item.path) { if (item.state === 'sending') item.state = 'uncertain'; pending.set(item.body.requestId, item); } } catch { /* Ignore corrupt browser state. */ }
 const persistPending = () => storage.set('pending', JSON.stringify([...pending.values()].slice(-100)));
+state.mode = storage.get('mode', 'canvas') === 'queue' ? 'queue' : 'canvas';
+state.focus = storage.get('focus', '1') !== '0';
 const requestId = () => crypto.randomUUID();
 const selectedSession = () => bootstrap?.sessions.find(s => s.id === state.session);
 const activeTurn = s => s && ['running','starting','waiting'].includes(s.state);
@@ -348,6 +346,7 @@ async function selectSession(id) {
   state.node = priorSession === id && snapshot.nodes.some(n => n.id === priorNode && n.workstreamId === s.rootNodeId) ? priorNode : (!snapshot.nodes.length && wanted && new URLSearchParams(location.search).get('session') === id ? wanted : s.rootNodeId);
   wanted = '';
   requestToReview=null;
+  state.panel = state.node === s.rootNodeId ? 'talk' : 'inspect';
   state.expanded = false; state.conversationFollow = true;
   consoleDetail = null; team=null;childDetail=null;childLoad++;renderTeamRequests();renderMemberControls();detail = null; detailHash = ''; snapshotHash = ''; setError('console-error', '');
   sessionLoading = true;
@@ -374,7 +373,7 @@ function renderSession() {
   el('view-only').hidden = !!s || !state.stream;
   el('conversation-title').textContent = s?.title || (state.stream ? group()?.name || 'External workstream' : 'What are we building?');
   el('conversation-context').textContent = s ? `${s.mode === 'cos' ? 'Chief of staff' : 'Advisor'} / ${hostName(s.host)}` : state.stream ? 'External · view only' : 'Crew console';
-  el('conversation-meta').textContent = s ? `${s.model || 'Host default'}${s.effort ? ' · ' + s.effort : ''} · ${s.cwd}` : state.stream ? 'Observe the team here. Talk to this root in its host app.' : 'Launch a root. Talk here. Follow the whole team alongside it.';
+  el('conversation-meta').textContent = s ? `${s.model || 'Host default'}${s.effort ? ' · ' + s.effort : ''} · ${s.cwd}` : state.stream ? 'Observe the team here. Talk to this root in its host app.' : 'Launch a root. Talk here. Follow the whole team on the canvas.';
   el('session-state').textContent = s ? `${s.state}${s.pendingRequests ? ' · needs your answer' : ''}` : '';
   el('older').hidden = !s || !consoleDetail?.before;
   el('older').disabled = loadingHistory || (historyBySession.get(state.session)?.size || 0)>=500;
@@ -480,7 +479,7 @@ function renderRequestCards(container, requests, target) {
     const card = document.createElement('form'); card.className = 'cw-request'; card.dataset.request = r.id;
     const heading = `<p class="cw-request-owner">${esc(target.title)}</p><div class="cw-eyebrow">${r.kind === 'approval' ? 'Approval needed' : 'Your input needed'}</div><h3>${esc(r.title)}</h3>`;
     if (r.kind === 'approval') card.innerHTML = heading + `<p>${esc(r.description)}</p><div class="cw-request-actions">${r.options.map(o => `<button type="submit" name="option" value="${esc(o.id)}" aria-label="${esc(o.label)}" class="cw-secondary">${esc(o.label)}</button>`).join('')}</div>`;
-    else card.innerHTML = heading + r.questions.map((q, qi) => `<fieldset data-question="${esc(q.id)}"><legend>${esc(q.question)}</legend>${(q.options || []).map((o, oi) => `<label class="cw-question-option"><input type="${q.multiSelect ? 'checkbox' : 'radio'}" name="q-${qi}" value="${esc(o.label)}"><span>${esc(o.label)}${o.description ? `<br><span class="cw-muted">${esc(o.description)}</span>` : ''}</span></label>`).join('')}<label class="cw-sr-only" for="answer-${esc(target.runId || 'root')}-${esc(r.id)}-${qi}">Written answer: ${esc(q.question)}</label><textarea id="answer-${esc(target.runId || 'root')}-${esc(r.id)}-${qi}" name="text-${qi}" rows="2" placeholder="${q.options?.length ? 'Or write your answer…' : 'Your answer…'}"></textarea></fieldset>`).join('') + '<div class="cw-request-actions"><button type="submit" class="cw-primary">Send answers</button></div>';
+    else card.innerHTML = heading + r.questions.map((q, qi) => `<fieldset data-question="${esc(q.id)}"><legend>${esc(q.question)}</legend>${(q.options || []).map((o, oi) => `<label class="cw-question-option"><input type="${q.multiSelect ? 'checkbox' : 'radio'}" name="q-${qi}" value="${esc(o.label)}"><span>${esc(o.label)}${o.description ? `<br><span class="cw-muted">${esc(o.description)}</span>` : ''}</span></label>`).join('')}<label class="cw-sr-only" for="answer-${esc((target.prefix || '') + (target.runId || 'root'))}-${esc(r.id)}-${qi}">Written answer: ${esc(q.question)}</label><textarea id="answer-${esc((target.prefix || '') + (target.runId || 'root'))}-${esc(r.id)}-${qi}" name="text-${qi}" rows="2" placeholder="${q.options?.length ? 'Or write your answer…' : 'Your answer…'}"></textarea></fieldset>`).join('') + '<div class="cw-request-actions"><button type="submit" class="cw-primary">Send answers</button></div>';
     card.insertAdjacentHTML('beforeend','<p class="cw-request-status" role="status"></p>');
     const saved=[...pending.values()].find(p=>p.sessionId===target.sessionId && p.runId===target.runId && p.body.pendingRequestId===r.id && p.state!=='failed');
     if(saved){card.querySelectorAll('button,input,textarea').forEach(e=>e.disabled=true);card.querySelector('.cw-request-status').textContent=commandLabels[saved.state];}
@@ -745,6 +744,307 @@ el('reconnect').addEventListener('click', async () => {
   if (ok && state.session) await selectSession(state.session); else connect();
 });
 window.addEventListener('pagehide',saveDraft);
+
+
+// Canvas, queue and panel. Positions are set through the CSSOM: the page's CSP allows no inline styles.
+const FAULT_STATES = new Set(['failed','blocked','stalled']);
+const SVG = 'http://www.w3.org/2000/svg';
+const flowEls = new Map();
+let lastFlow = null;
+let queueNumbers = new Map();
+let knownEntries = new Map();
+let clearedLog = [];
+let pickTried = '';
+let nowKey = '';
+let panelDrag = null;
+const changed = (e, k, v) => { const c = e.__c || (e.__c = {}); if (c[k] === v) return false; c[k] = v; return true; };
+const setHtml = (e, html) => { if (changed(e, 'html', html)) e.innerHTML = html; };
+const setText = (e, text) => { if (changed(e, 'text', text)) e.textContent = text; };
+const waited = at => { const e = elapsed(at); return e === 'Just now' ? '<1m' : e.replace(' ago', '').toLowerCase(); };
+
+function refreshQueue() {
+  const next = sortQueue(buildQueue(snapshot.nodes, bootstrap?.sessions || [], queueItems), state.order);
+  const ids = new Set(next.map(e => e.id));
+  // An entry that was here and is gone was cleared, here or in its host.
+  if (snapshot.nodes.length) for (const [id, e] of knownEntries) if (!ids.has(id)) clearedLog.unshift({ id, who: e.who, label: e.label, number: queueNumbers.get(id) || '' });
+  clearedLog = clearedLog.slice(0, 30);
+  knownEntries = new Map(next.map(e => [e.id, e]));
+  queueEntries = next;
+  queueNumbers = new Map(sortQueue(next, 'urgency').map((e, i) => [e.id, String(i + 1).padStart(2, '0')]));
+}
+
+function toneOf(n) {
+  const entry = queueEntries.find(e => e.nodeId === n.id);
+  if (entry) return entry.kind === 'fault' ? 'fault' : 'you';
+  if (FAULT_STATES.has(n.state) && n.consoleState !== 'closed') return 'fault';
+  return (n.consoleState ? ['running','starting'].includes(n.consoleState) : n.state === 'running') ? 'run' : 'idle';
+}
+
+function orderedStreams() {
+  const q = state.query.toLowerCase();
+  const managed = (bootstrap?.sessions || []).map(s => s.rootNodeId);
+  const rank = w => { const i = managed.indexOf(w.id); return i < 0 ? managed.length : i; };
+  return snapshot.workstreams.filter(w => !q || (w.name + ' ' + w.project).toLowerCase().includes(q) || snapshot.nodes.some(n => n.workstreamId === w.id && n.name.toLowerCase().includes(q)))
+    .slice().sort((a, b) => rank(a) - rank(b));
+}
+
+function renderFlow() {
+  const field = el('map');
+  const seen = new Set();
+  const make = (key, tag, parent) => {
+    let e = flowEls.get(key);
+    if (!e) { e = tag === 'path' || tag === 'svg' ? document.createElementNS(SVG, tag) : document.createElement(tag); flowEls.set(key, e); parent.append(e); }
+    seen.add(key);
+    return e;
+  };
+  const cls = (e, value) => { if (changed(e, 'class', value)) e.setAttribute('class', value); };
+  const place = (e, b) => { const v = [b.x - b.w / 2, b.y - b.h / 2, b.w, b.h].join(); if (!changed(e, 'box', v)) return; e.style.left = b.x - b.w / 2 + 'px'; e.style.top = b.y - b.h / 2 + 'px'; e.style.width = b.w + 'px'; e.style.height = b.h + 'px'; };
+  const lanesLayer = make('layer:lanes', 'div', field), svg = make('layer:svg', 'svg', field), packets = make('layer:packets', 'div', field), nodesLayer = make('layer:nodes', 'div', field);
+  cls(lanesLayer, 'cw-layer'); cls(svg, 'cw-links'); cls(packets, 'cw-layer'); cls(nodesLayer, 'cw-layer');
+  svg.setAttribute('aria-hidden', 'true');
+
+  const byId = new Map(snapshot.nodes.map(n => [n.id, n]));
+  const tones = new Map(snapshot.nodes.map(n => [n.id, toneOf(n)]));
+  const below = { you: new Set(), fault: new Set(), run: new Set() };
+  for (const n of snapshot.nodes) {
+    const set = below[tones.get(n.id)];
+    if (!set) continue;
+    for (let p = n, guard = 0; p && guard < 50 && !set.has(p.id); p = byId.get(p.parentId), guard++) set.add(p.id);
+    set.add(n.workstreamId);
+  }
+  const flow = lastFlow = layoutFlow(snapshot.nodes, orderedStreams(), { open: state.open, focus: state.focus, hot: new Set(queueEntries.map(e => e.nodeId)) });
+  if (changed(field, 'size', flow.width + 'x' + flow.height)) { field.style.width = flow.width + 460 + 'px'; field.style.height = flow.height + 'px'; svg.setAttribute('width', String(flow.width)); svg.setAttribute('height', String(flow.height)); }
+
+  for (const lane of flow.lanes) {
+    const e = make('lane:' + lane.id, 'div', lanesLayer);
+    if (!e.firstChild) e.innerHTML = '<button type="button" class="cw-lane-toggle"></button>';
+    cls(e, 'cw-lane');
+    place(e, { x: 186 + (flow.width - 226) / 2, y: lane.top + lane.height / 2, w: flow.width - 226, h: lane.height });
+    const toggle = e.firstChild;
+    toggle.dataset.lane = lane.id; toggle.hidden = !lane.members;
+    setText(toggle, lane.open ? '–' : '+');
+    toggle.setAttribute('aria-expanded', String(lane.open));
+    toggle.setAttribute('aria-label', (lane.open ? 'Fold ' : 'Unfold ') + (byId.get(lane.id)?.name || 'this stream'));
+  }
+
+  const kindOf = target => {
+    if (target.startsWith('sum:')) { const lane = snapshot.nodes.filter(n => n.workstreamId === target.slice(4) && n.id !== target.slice(4)).map(n => tones.get(n.id)); return lane.includes('you') ? 'back' : lane.includes('fault') ? 'fault' : lane.includes('run') ? 'fwd' : 'idle'; }
+    return below.you.has(target) ? 'back' : below.fault.has(target) ? 'fault' : below.run.has(target) ? 'fwd' : 'idle';
+  };
+  flow.links.forEach(([from, to], index) => {
+    const a = flow.boxes.get(from), b = flow.boxes.get(to);
+    if (!a || !b) return;
+    const d = edgePath(a, b), kind = kindOf(to), key = from + '>' + to;
+    const path = make('edge:' + key, 'path', svg);
+    cls(path, 'cw-edge cw-edge-' + kind);
+    if (changed(path, 'd', d)) path.setAttribute('d', d);
+    if (kind !== 'back' && kind !== 'fwd') return;
+    const dot = make('packet:' + key, 'span', packets);
+    cls(dot, 'cw-packet' + (kind === 'back' ? ' cw-packet-back' : ''));
+    if (changed(dot, 'd', d)) dot.style.offsetPath = "path('" + d + "')";
+    if (changed(dot, 'pace', index)) { dot.style.animationDuration = 2.6 + index % 3 * .5 + 's'; dot.style.animationDelay = -(index * .4) + 's'; }
+  });
+
+  for (const [id, box] of flow.boxes) {
+    if (id === 'you') {
+      const e = make('you', 'div', nodesLayer);
+      if (!e.firstChild) e.innerHTML = '<strong>You</strong><span></span>';
+      cls(e, 'cw-you'); place(e, box);
+      setText(e.lastChild, queueEntries.length ? queueEntries.length + ' waiting' : 'all clear');
+      continue;
+    }
+    const e = make('node:' + id, 'button', nodesLayer);
+    if (!e.firstChild) { e.type = 'button'; e.innerHTML = '<span class="cw-orb" aria-hidden="true"></span><span class="cw-node-text"><span class="cw-node-title"></span><span class="cw-node-summary"></span></span><span class="cw-badge" hidden></span>'; }
+    const title = e.querySelector('.cw-node-title'), summary = e.querySelector('.cw-node-summary'), badge = e.querySelector('.cw-badge');
+    place(e, box);
+    if (box.kind === 'summary') {
+      const members = snapshot.nodes.filter(n => n.workstreamId === box.lane && n.id !== box.lane);
+      const count = tone => members.filter(n => tones.get(n.id) === tone).length;
+      const first = queueEntries.find(q => q.workstreamId === box.lane && q.nodeId !== box.lane);
+      e.dataset.laneOpen = box.lane;
+      cls(e, 'cw-node cw-kind-summary cw-tone-' + (count('you') ? 'you' : count('fault') ? 'fault' : count('run') ? 'run' : 'idle'));
+      setText(title, members.length + (members.length === 1 ? ' member' : ' members'));
+      setText(summary, [count('run') + ' running', count('you') ? count('you') + ' need you' : '', count('fault') ? count('fault') + ' fault' : ''].filter(Boolean).join(' · '));
+      e.setAttribute('aria-label', 'Unfold ' + (byId.get(box.lane)?.name || 'this stream'));
+      badge.hidden = !first; setText(badge, first ? queueNumbers.get(first.id) || '' : '');
+      continue;
+    }
+    const n = byId.get(id);
+    if (!n) continue;
+    const on = id === state.node, tone = tones.get(id), entry = queueEntries.find(q => q.nodeId === id);
+    e.dataset.node = id;
+    cls(e, 'cw-node cw-kind-' + box.kind + ' cw-tone-' + tone + (state.focus && !on && !below.you.has(id) && !below.fault.has(id) ? ' cw-dim' : ''));
+    e.setAttribute('aria-pressed', String(on));
+    e.setAttribute('aria-label', n.name + ', ' + status(n));
+    setText(title, n.name); setText(summary, nodeSummary(n));
+    badge.hidden = !entry; setText(badge, entry ? queueNumbers.get(entry.id) || '' : '');
+  }
+  for (const [key, e] of flowEls) if (!seen.has(key) && key !== 'tether') { e.remove(); flowEls.delete(key); }
+  updateTether();
+}
+
+/** A dotted line from the selected node to the panel that shows it. */
+function updateTether() {
+  const svg = flowEls.get('layer:svg');
+  if (!svg || !lastFlow) return;
+  let path = flowEls.get('tether');
+  if (!path) { path = document.createElementNS(SVG, 'path'); path.setAttribute('class', 'cw-edge cw-edge-tether'); flowEls.set('tether', path); }
+  if (path.parentNode !== svg) svg.append(path);
+  const box = lastFlow.boxes.get(state.node), panel = el('panel');
+  let d = '';
+  if (box && state.mode === 'canvas' && getComputedStyle(panel).position === 'absolute') {
+    const p = panel.getBoundingClientRect(), f = el('map').getBoundingClientRect();
+    const sx = box.x + box.w / 2 + 6, tx = p.left - f.left - 4, ty = p.top - f.top + 30;
+    if (tx > sx + 24) { const dx = Math.max(40, (tx - sx) * .5); d = 'M ' + sx + ' ' + box.y + ' C ' + (sx + dx) + ' ' + box.y + ', ' + (tx - dx) + ' ' + ty + ', ' + tx + ' ' + ty; }
+  }
+  if (changed(path, 'd', d)) path.setAttribute('d', d);
+}
+
+function renderPanel() {
+  el('panel').dataset.panel = state.panel;
+  root.querySelectorAll('[data-panel-set]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.panelSet === state.panel)));
+}
+
+function applyMode() {
+  root.dataset.mode = state.mode;
+  el('queue-view').hidden = state.mode !== 'queue';
+  root.querySelectorAll('[data-mode-set]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.modeSet === state.mode)));
+  el('focus-toggle').setAttribute('aria-pressed', String(state.focus));
+  el('focus-toggle').hidden = state.mode !== 'canvas';
+  storage.set('mode', state.mode); storage.set('focus', state.focus ? '1' : '0');
+  renderFlow(); renderQueue();
+}
+
+/** Selects a node wherever it lives: its root's session is opened first when it has one. */
+async function pickNode(id, requestId) {
+  const n = snapshot.nodes.find(n => n.id === id);
+  if (!n) return;
+  const owner = bootstrap?.sessions.find(s => s.rootNodeId === n.workstreamId);
+  if (owner) {
+    if (state.session !== owner.id) { wanted = ''; await selectSession(owner.id); }
+    if (id !== owner.rootNodeId || state.node !== id) select(id, requestId);
+    else { state.panel = 'talk'; renderPanel(); renderFlow(); }
+    return;
+  }
+  if (state.session) { saveDraft(); state.session = ''; consoleDetail = null; team = null; childDetail = null; renderTeamRequests(); renderMemberControls(); updateSelectionUrl(); renderSession(); }
+  select(id, requestId);
+}
+
+const currentEntry = () => queueEntries.find(e => e.id === state.entry) || queueEntries[0] || null;
+const badgeHtml = e => '<span class="cw-badge' + (e.kind === 'fault' ? ' cw-fault' : '') + '">' + esc(queueNumbers.get(e.id) || '') + '</span>';
+
+function renderQueue() {
+  const count = queueEntries.length;
+  setText(el('queue-count'), count ? String(count) : '');
+  const working = snapshot.nodes.filter(n => toneOf(n) === 'run').length, streams = snapshot.workstreams.length;
+  setText(el('sitrep'), snapshot.nodes.length
+    ? (count ? count + (count === 1 ? ' thing is' : ' things are') + ' waiting on you' : 'Nothing is waiting on you') + ' · ' + working + ' working · ' + streams + (streams === 1 ? ' stream' : ' streams')
+    : 'No Crew work yet. Start a session and it flows across this canvas.');
+  setHtml(el('queue-rail'), '<strong>Queue</strong>' + (count ? queueEntries.map(e => '<button type="button" class="cw-rail-item" data-entry="' + esc(e.id) + '" aria-current="' + (e.nodeId === state.node) + '" aria-label="' + esc(e.label + ' from ' + e.who) + '">'
+    + badgeHtml(e) + '<span><b>' + esc(e.who) + '</b><small>' + esc(e.label.toLowerCase() + ' · ' + e.stream + ' · ' + waited(e.since)) + '</small></span></button>').join('') : '<span>Nothing is waiting on you.</span>'));
+  if (state.mode === 'queue') renderQueueView();
+}
+
+function renderQueueView() {
+  const cur = currentEntry();
+  const at = cur ? queueEntries.indexOf(cur) : -1;
+  const after = cur ? queueEntries.slice(at + 1).concat(queueEntries.slice(0, at)) : [];
+  setText(el('next-count'), after.length ? after.length + ' more' : '');
+  setHtml(el('up-next'), after.slice(0, 6).map(e => '<button type="button" class="cw-q-card" data-entry="' + esc(e.id) + '"><span>' + badgeHtml(e) + esc(e.label) + '<small>' + esc(waited(e.since)) + '</small></span><b>' + esc(e.title) + '</b><small>' + esc(e.who + ' · ' + e.stream) + '</small></button>').join('')
+    || '<p class="cw-subtitle">Nothing else is waiting.</p>');
+  setText(el('cleared-count'), String(clearedLog.length));
+  setHtml(el('cleared'), clearedLog.slice(0, 8).map(c => '<div class="cw-q-done"><span class="cw-badge">' + esc(c.number) + '</span><span><b>' + esc(c.who) + '</b><small>' + esc(c.label.toLowerCase()) + ' cleared</small></span></div>').join(''));
+  setText(el('cleared-note'), clearedLog.length ? 'Each one is already on its way back to its agent.' : 'What you clear lands here, newest first.');
+  el('wire-out').classList.toggle('cw-live', clearedLog.length > 0);
+  el('wire-in').classList.toggle('cw-live', after.length > 0);
+  root.querySelectorAll('[data-order]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.order === state.order)));
+  const now = el('queue-now');
+  if (!cur) {
+    nowKey = '';
+    setHtml(now, '<article class="cw-now cw-calm"><h1>All clear.</h1><p>Nothing is waiting on you. Whatever an agent needs next arrives from the right.</p></article>');
+    return;
+  }
+  // Keep the live focus on this entry's node, so its output and its controls load.
+  if (state.node !== cur.nodeId && pickTried !== cur.id) { pickTried = cur.id; pickNode(cur.nodeId); }
+  if (nowKey !== cur.id) {
+    nowKey = cur.id;
+    const path = [];
+    for (let p = snapshot.nodes.find(n => n.id === cur.nodeId), guard = 0; p && guard < 20; p = snapshot.nodes.find(n => n.id === p.parentId), guard++) path.unshift(p.name);
+    now.__c = {};
+    now.innerHTML = '<article class="cw-now' + (cur.kind === 'fault' ? ' cw-fault' : '') + '"><div class="cw-now-head">' + badgeHtml(cur) + '<span>' + esc(cur.label) + '</span><span class="cw-tag">' + esc(cur.stream) + '</span><span class="cw-mono" id="now-age"></span></div>'
+      + '<div class="cw-path"><span>You</span>' + path.map(name => '<i aria-hidden="true"></i><span>' + esc(name) + '</span>').join('') + '</div><h1>' + esc(cur.title) + '</h1><p id="now-copy"></p><div id="now-request"></div>'
+      + '<div class="cw-evidence"><div>live output</div><pre id="now-evidence"></pre></div><div class="cw-now-actions" id="now-actions"></div></article>';
+  }
+  setText(el('now-age'), 'waiting ' + waited(cur.since));
+  const member = team?.sessionId === cur.sessionId ? team.children.find(c => c.runId === cur.runId) : null;
+  const copy = cur.request ? '' : cur.kind === 'attention' ? 'It is waiting for an answer in its host app. The console can only observe it.'
+    : !cur.runId ? 'Resume reconnects this root. Its conversation and its team are retained.'
+    : member?.managed ? 'Its files and history are retained. Resume reconnects it from the console; agent mail never does.'
+    : 'This member has no console control connection. Resolve it in its host app.';
+  setText(el('now-copy'), copy); el('now-copy').hidden = !copy;
+  if (cur.request) renderRequestCards(el('now-request'), [cur.request], { sessionId: cur.sessionId, ...(cur.runId ? { runId: cur.runId } : {}), title: cur.who, prefix: 'queue-' });
+  const ready = state.node === cur.nodeId && capability === 'ready';
+  setHtml(el('now-actions'), (cur.kind === 'fault' && !cur.runId && ready ? '<button type="button" class="cw-go" data-action="resume">Resume session</button>' : '')
+    + (cur.kind === 'fault' && member?.managed && ready ? '<button type="button" class="cw-go" data-child-action="resume">Resume member</button><button type="button" class="cw-stop" data-child-action="stop">Stop member</button>' : '')
+    + '<button type="button" data-open-node="' + esc(cur.nodeId) + '">Open on canvas</button>' + (after.length ? '<button type="button" class="cw-later" data-queue-later>Later</button>' : ''));
+  renderQueueEvidence();
+}
+
+function renderQueueEvidence() {
+  const pre = document.getElementById('now-evidence');
+  const cur = currentEntry();
+  if (!pre || !cur || state.mode !== 'queue') return;
+  const events = state.node !== cur.nodeId ? null : childDetail?.child.runId === state.node ? childDetail.events : detail?.events;
+  setText(pre, !events ? 'Reading its output…' : events.length ? events.slice(-4).map(e => (e.at ? time(e.at) + '  ' : '') + (e.title || e.kind) + '\n' + String(e.text || '').slice(-600)).join('\n\n') : 'No public output recorded yet.');
+}
+
+root.addEventListener('click', event => {
+  const b = event.target.closest('button');
+  if (!b) return;
+  if (b.dataset.modeSet) { state.mode = b.dataset.modeSet; applyMode(); }
+  else if (b.id === 'focus-toggle') { state.focus = !state.focus; state.open = {}; applyMode(); }
+  else if (b.dataset.lane) { const lane = lastFlow?.lanes.find(l => l.id === b.dataset.lane); if (lane) { state.open[lane.id] = !lane.open; renderFlow(); } }
+  else if (b.dataset.laneOpen) { state.open[b.dataset.laneOpen] = true; renderFlow(); }
+  else if (b.dataset.panelSet) { state.panel = b.dataset.panelSet; renderPanel(); }
+  else if (b.dataset.order) { state.order = b.dataset.order; state.entry = ''; refreshQueue(); renderQueue(); }
+  else if (b.dataset.entry) {
+    const entry = queueEntries.find(e => e.id === b.dataset.entry);
+    if (!entry) return;
+    state.entry = entry.id;
+    if (state.mode === 'queue') { renderQueue(); return; }
+    if (state.open[entry.workstreamId] === false) delete state.open[entry.workstreamId];
+    pickNode(entry.nodeId, entry.request?.id);
+  }
+  else if (b.dataset.openNode) { state.mode = 'canvas'; applyMode(); pickNode(b.dataset.openNode); }
+  else if (b.hasAttribute('data-queue-later')) stepQueue(1);
+});
+function stepQueue(dir) {
+  if (queueEntries.length < 2) return;
+  const at = queueEntries.findIndex(e => e.id === currentEntry()?.id);
+  state.entry = queueEntries[(at + dir + queueEntries.length) % queueEntries.length].id;
+  renderQueue();
+}
+document.addEventListener('keydown', event => {
+  if (state.mode !== 'queue' || event.metaKey || event.ctrlKey || event.altKey || document.querySelector('dialog[open]')) return;
+  if (['INPUT','TEXTAREA','SELECT'].includes(event.target?.tagName)) return;
+  if (event.key === 'j') { event.preventDefault(); stepQueue(1); }
+  else if (event.key === 'k') { event.preventDefault(); stepQueue(-1); }
+});
+el('panel-grip').addEventListener('pointerdown', event => {
+  const panel = el('panel');
+  const at = (panel.style.translate || '0px 0px').split(' ').map(v => parseFloat(v) || 0);
+  panelDrag = { x: event.clientX, y: event.clientY, ox: at[0], oy: at[1] || 0 };
+  event.currentTarget.setPointerCapture(event.pointerId);
+});
+el('panel-grip').addEventListener('pointermove', event => {
+  if (!panelDrag) return;
+  el('panel').style.translate = panelDrag.ox + event.clientX - panelDrag.x + 'px ' + (panelDrag.oy + event.clientY - panelDrag.y) + 'px';
+  updateTether();
+});
+el('panel-grip').addEventListener('pointerup', () => { panelDrag = null; });
+el('plane').addEventListener('scroll', updateTether, {passive:true});
+window.addEventListener('resize', updateTether);
+applyMode();
 
 (async () => {
   await loadBootstrap();

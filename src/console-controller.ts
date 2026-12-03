@@ -8,7 +8,7 @@ import { loadConfig, home, readJson, withLock, withLockAsync, writeJson } from '
 import { hostEnv } from './spawn.ts';
 import { acceptIntent, appendConsoleChanges, consoleArgsHash, consoleDetail, consoleEvents, consoleRequests, consoleSessions, ConsoleError, directoryExists, intentHash, metaPath, publicSession, readMeta, readReceipt, readView, receiptPath, SAFE_CONSOLE_ID, sessionDir, supervisorAlive, writeView } from './console-store.ts';
 import type { ConsoleIntent, ConsoleMeta, ConsoleView } from './console-store.ts';
-import type { ConsoleAction, ConsoleAnswer, ConsoleBootstrap, ConsoleCapabilities, ConsoleConfiguration, ConsoleLaunch, ConsoleMessage, ConsoleMutation, ConsoleProvider, ConsoleUpdate } from './console-types.ts';
+import type { ConsoleAction, ConsoleAnswer, ConsoleBootstrap, ConsoleCapabilities, ConsoleConfiguration, ConsoleLaunch, ConsoleMessage, ConsoleMutation, ConsoleProvider, ConsoleQueueItem, ConsoleUpdate } from './console-types.ts';
 import type { ConsoleChildMutation } from './console-types.ts';
 import { belongsToRoot, childRun, consoleChildDetail, consoleTeam, ownedChild } from './console-children.ts';
 import type { RunMeta } from './types.ts';
@@ -188,7 +188,23 @@ export class ConsoleController {
   childEvents(id: string, runId: string, cursor?: string, limit?: number) {
     const run = this.requireChild(id, runId); return consoleEvents(run.console!.sessionId, cursor, limit, this.root);
   }
-  update(id?: string, run?: string): ConsoleUpdate { return { sessions: consoleSessions(this.root), detail: id ? this.detail(id) ?? null : null,
+  /** Requests are read per open root, so one client can answer any of them without selecting its session first. */
+  queue(): ConsoleQueueItem[] {
+    const items: ConsoleQueueItem[] = [];
+    for (const session of consoleSessions(this.root)) {
+      if (session.state === 'closed') continue;
+      if (session.pendingRequests) for (const request of consoleRequests(session.id, this.root)) {
+        items.push({ sessionId: session.id, title: session.title, role: session.mode, host: session.host, request });
+      }
+      const team = consoleTeam(session.id, this.root);
+      for (const { runId, request } of team?.pendingRequests ?? []) {
+        const child = team!.children.find(c => c.runId === runId);
+        items.push({ sessionId: session.id, runId, title: child?.title ?? runId, role: child?.role ?? 'builder', host: child?.host ?? session.host, request });
+      }
+    }
+    return items;
+  }
+  update(id?: string, run?: string): ConsoleUpdate { return { sessions: consoleSessions(this.root), queue: this.queue(), detail: id ? this.detail(id) ?? null : null,
     team: id ? this.team(id) ?? null : null, childDetail: id && run ? this.childDetail(id, run) ?? null : null }; }
   /** Called only after crew spawn reserves a routed child and its owned metadata. */
   async launchChild(run: RunMeta): Promise<void> {

@@ -1,0 +1,69 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { buildQueue, edgePath, layoutFlow, sortQueue } from '../web/flow-layout.js';
+import type { DashboardNode, Workstream } from '../src/dashboard-observe.ts';
+import type { ConsoleQueueItem, ConsoleSession } from '../src/console-types.ts';
+
+const at = '2026-01-01T10:00:00.000Z';
+const node = (id: string, workstreamId: string, parentId?: string, extra: Partial<DashboardNode> = {}): DashboardNode => ({
+  id, workstreamId, ...(parentId ? { parentId } : {}), name: id, role: id === workstreamId ? 'root' : 'builder', host: 'codex', cwd: '/w', state: 'running', createdAt: at, updatedAt: at, ...extra,
+});
+const stream = (id: string, runs: number): Workstream => ({ id, name: id, project: 'w', updatedAt: at, runs, running: 0, attention: 0 });
+const session = (id: string, extra: Partial<ConsoleSession> = {}): ConsoleSession => ({
+  id, title: id, cwd: '/w', mode: 'cos', host: 'claude', access: 'default', state: 'running', revision: 1, createdAt: at, updatedAt: at, rootNodeId: `console-${id}`,
+  capabilities: { activeInput: 'queue', interrupt: true, approvals: true, questions: true }, pendingRequests: 0, ...extra,
+});
+
+test('each workstream gets a lane with parents centred on their children', () => {
+  const nodes = [node('a', 'a'), node('lead', 'a', 'a', { role: 'advisor' }), node('b1', 'a', 'lead'), node('b2', 'a', 'lead'), node('z', 'z')];
+  const flow = layoutFlow(nodes, [stream('a', 3), stream('z', 0)]);
+  const box = (id: string) => flow.boxes.get(id)!;
+  assert.deepEqual(flow.lanes.map(l => [l.id, l.open, l.members]), [['a', true, 3], ['z', false, 0]]);
+  assert.ok(box('a').x < box('lead').x && box('lead').x < box('b1').x);
+  assert.equal(box('lead').y, (box('b1').y + box('b2').y) / 2);
+  assert.equal(box('a').y, box('lead').y);
+  assert.equal(box('b2').y - box('b1').y, 52);
+  assert.ok(box('z').y > flow.lanes[0]!.top + flow.lanes[0]!.height);
+  assert.deepEqual(flow.links.filter(l => l[0] === 'you').map(l => l[1]), ['a', 'z']);
+  assert.ok(flow.links.some(l => l[0] === 'lead' && l[1] === 'b2'));
+  assert.match(edgePath(box('lead'), box('b1')), /^M [\d.]+ [\d.]+ C /);
+});
+
+test('focus folds lanes that do not need the person, and an explicit choice wins', () => {
+  const nodes = [node('a', 'a'), node('a1', 'a', 'a'), node('q', 'q'), node('q1', 'q', 'q')];
+  const streams = [stream('a', 1), stream('q', 1)];
+  const focused = layoutFlow(nodes, streams, { focus: true, hot: new Set(['q1']) });
+  assert.deepEqual(focused.lanes.map(l => l.open), [false, true]);
+  assert.equal(focused.boxes.get('sum:a')!.kind, 'summary');
+  assert.equal(focused.boxes.has('a1'), false);
+  assert.ok(focused.links.some(l => l[0] === 'a' && l[1] === 'sum:a'));
+  const forced = layoutFlow(nodes, streams, { focus: true, hot: new Set(['q1']), open: { a: true, q: false } });
+  assert.deepEqual(forced.lanes.map(l => l.open), [true, false]);
+});
+
+test('a member whose parent is missing hangs from its root, and cycles end', () => {
+  const nodes = [node('a', 'a'), node('lost', 'a', 'gone'), node('x', 'a', 'y'), node('y', 'a', 'x')];
+  const flow = layoutFlow(nodes, [stream('a', 3)]);
+  assert.ok(flow.links.some(l => l[0] === 'a' && l[1] === 'lost'));
+  assert.ok(flow.boxes.has('lost') && flow.boxes.has('x') && flow.boxes.has('y'));
+  assert.equal(flow.lanes[0]!.height, 3 * 52 + 8);
+});
+
+test('the queue lists answerable requests first, then faults, then host-only waits', () => {
+  const s = session('one', { pendingRequests: 1 });
+  const broken = session('two', { state: 'disconnected', updatedAt: '2026-01-01T09:00:00.000Z' });
+  const nodes = [
+    node(s.rootNodeId, s.rootNodeId), node('core', s.rootNodeId, s.rootNodeId, { waitingSince: '2026-01-01T09:30:00.000Z' }),
+    node('dead', s.rootNodeId, s.rootNodeId, { state: 'failed', status: 'pipe closed' }), node('closed', s.rootNodeId, s.rootNodeId, { state: 'failed', consoleState: 'closed' }),
+    node(broken.rootNodeId, broken.rootNodeId), node('ext', 'ext'), node('ext1', 'ext', 'ext', { waitingSince: '2026-01-01T08:00:00.000Z' }),
+  ];
+  const requests: ConsoleQueueItem[] = [{ sessionId: 'one', runId: 'core', title: 'console-core', role: 'builder', host: 'codex', request: { id: 'approve-1', kind: 'approval', title: 'Allow write', description: 'x', options: [{ id: 'yes', label: 'Allow' }] } }];
+  const queue = buildQueue(nodes, [s, broken], requests);
+  assert.deepEqual(queue.map(i => [i.kind, i.nodeId]), [['approval', 'core'], ['fault', broken.rootNodeId], ['fault', 'dead'], ['attention', 'ext1']]);
+  assert.equal(queue[0]!.id, 'request:one:core:approve-1');
+  assert.equal(queue[0]!.since, '2026-01-01T09:30:00.000Z');
+  assert.equal(queue[2]!.title, 'pipe closed');
+  assert.equal(queue[3]!.sessionId, undefined);
+  assert.deepEqual(sortQueue(queue, 'oldest').map(i => i.nodeId), ['ext1', broken.rootNodeId, 'core', 'dead']);
+  assert.deepEqual(buildQueue(nodes).map(i => [i.kind, i.nodeId, i.sessionId]), [['fault', 'dead', undefined], ['attention', 'ext1', undefined], ['attention', 'core', undefined]]);
+});

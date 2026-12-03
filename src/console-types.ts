@@ -99,9 +99,22 @@ export interface ConsoleBootstrap {
   sessions: ConsoleSession[];
 }
 
+/** One pending approval or question, addressed so the client can answer it without selecting its session. */
+export interface ConsoleQueueItem {
+  sessionId: string;
+  /** Managed member run; absent when the root itself asks. */
+  runId?: string;
+  title: string;
+  role: ConsoleMode | ConsoleChild['role'];
+  host: ConsoleChild['host'];
+  request: ConsoleRequest;
+}
+
 /** Appended to the existing dashboard SSE update. The observer remains read-only. */
 export interface ConsoleUpdate {
   sessions: ConsoleSession[];
+  /** Every pending request across open roots and their managed members, in session order. */
+  queue: ConsoleQueueItem[];
   detail: ConsoleDetail | null;
   team?: ConsoleTeam | null;
   childDetail?: ConsoleChildDetail | null;
