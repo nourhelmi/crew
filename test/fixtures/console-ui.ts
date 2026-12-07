@@ -27,6 +27,7 @@ const childDetails=new Map(children.map(child=>[child.runId,{child,events:[{id:'
 const observedEvents=[{id:'output',at,kind:'tool',title:'Verification',text:'Fixture output <script>window.injected=true</script>\nState remains private. No inbox consumed.'},{id:'observed-prose',at,kind:'message',title:'Agent',text:'# Member progress\n\nReviewed **delivery**.\n\n- one\n- two'}];
 const team=()=>({sessionId:'session-1',children,pendingRequests:[...childDetails.values()].flatMap(d=>d.requests.map(request=>({runId:d.child.runId,request})))});
 const seen={entries:[] as string[],streams:[] as string[]};
+let seenSupported=true; // false imitates a server started before dismissals existed
 const queue=()=>[...[...details.values()].flatMap(d=>d.requests.map(request=>({sessionId:d.session.id,title:d.session.title,role:d.session.mode,host:d.session.host,request}))),...team().pendingRequests.map(p=>{const c=children.find(c=>c.runId===p.runId)!;return{sessionId:'session-1',runId:p.runId,title:c.title,role:c.role,host:c.host,request:p.request};})];
 type ChildMutation = {child:(typeof children)[number];command:NonNullable<ConsoleDetail['commands']>[number]};
 const receipts = new Map<string,{body:string;result:ConsoleMutation | ChildMutation}>();
@@ -40,6 +41,7 @@ const server = createServer(async (req,res) => {
   let text='';for await (const chunk of req) text+=String(chunk);
   const body = JSON.parse(text) as Record<string,unknown>;
   if (url.pathname === '/api/console/seen') {
+   if(!seenSupported)return json(404,{error:'Not found',code:'NOT_FOUND'});
    const list=(k:string)=>Array.isArray(body[k])?body[k] as string[]:[];
    if(body.reset)seen.entries=[];
    seen.entries=[...new Set([...seen.entries,...list('mark')])].filter(k=>!list('unmark').includes(k));
@@ -48,6 +50,7 @@ const server = createServer(async (req,res) => {
   }
   if (url.pathname === '/fixture') {
    if (body.observer !== undefined) observerOnly = !!body.observer;
+   if (body.seenSupported !== undefined) seenSupported = !!body.seenSupported;
    if (body.fail) failNext = String(body.fail);
    const d = details.get(String(body.session || 'session-1'))!;
    if (body.state) {d.session.state = body.state as ConsoleSession['state'];d.session.revision++;}
@@ -117,6 +120,6 @@ const server = createServer(async (req,res) => {
  res.writeHead(200,{'Content-Type':asset.endsWith('js')?'text/javascript':asset.endsWith('css')?'text/css':'text/html'});res.end(readFileSync(new URL('../../web/'+asset,import.meta.url)));
 });
 let origin='';
-function publish(){for(const [res,url] of clients){const d=details.get(url.searchParams.get('session')||'');const id=url.searchParams.get('node')||'';const cd=childDetails.get(url.searchParams.get('run')||'');res.write('event: update\ndata: '+JSON.stringify({snapshot,detail:id?{id,source:'exec-log',updatedAt:at,truncated:false,events:observedEvents,packet:'# Mission\n\nOutcome: prove **delivery** semantics.\n\n- Synthetic fixture only',result:'# Status\n\nPASS: fixture submission\n\n## Evidence\n\nUse `submission-1`.',messages:[{at,from:'parent',kind:'message',text:'Verify the failure path.'}],warnings:[]}:null,...(!observerOnly?{console:{sessions,queue:queue(),seen,team:d?.session.id==='session-1'?team():null,childDetail:cd || null,detail:d?{...d,events:d.events.slice(-12),...(d.events.length>12?{before:String(d.events.length-12)}:{})}:null}}:{})})+'\n\n');}}
+function publish(){for(const [res,url] of clients){const d=details.get(url.searchParams.get('session')||'');const id=url.searchParams.get('node')||'';const cd=childDetails.get(url.searchParams.get('run')||'');res.write('event: update\ndata: '+JSON.stringify({snapshot,detail:id?{id,source:'exec-log',updatedAt:at,truncated:false,events:observedEvents,packet:'# Mission\n\nOutcome: prove **delivery** semantics.\n\n- Synthetic fixture only',result:'# Status\n\nPASS: fixture submission\n\n## Evidence\n\nUse `submission-1`.',messages:[{at,from:'parent',kind:'message',text:'Verify the failure path.'}],warnings:[]}:null,...(!observerOnly?{console:{sessions,queue:queue(),...(seenSupported?{seen}:{}),team:d?.session.id==='session-1'?team():null,childDetail:cd || null,detail:d?{...d,events:d.events.slice(-12),...(d.events.length>12?{before:String(d.events.length-12)}:{})}:null}}:{})})+'\n\n');}}
 server.listen(Number(process.env.CONSOLE_FIXTURE_PORT || 0),'127.0.0.1',()=>{const address=server.address();if(!address||typeof address==='string')throw new Error('No address');origin='http://127.0.0.1:'+address.port;console.log(origin);});
 for(const signal of ['SIGTERM','SIGINT'] as const)process.on(signal,()=>{for(const res of clients.keys())res.end();server.close();});

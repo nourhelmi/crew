@@ -68,7 +68,8 @@ function connect() {
       const nextHash = JSON.stringify(update.snapshot);
       snapshot = update.snapshot;
       queueItems = update.console?.queue || [];
-      if (update.console?.seen) acceptSeen(update.console.seen);
+      seenSupported = !!update.console?.seen;
+      if (seenSupported) acceptSeen(update.console.seen);
       if (update.console && bootstrap) {
         bootstrap.sessions = update.console.sessions;
         const oldTeam=JSON.stringify(team);
@@ -764,6 +765,18 @@ let knownEntries = new Map();
 let clearedLog = [];
 let pickTried = '';
 let seenKey = '';
+/** False while the running server predates dismissals: the page is read from disk on each load, the server's code is not. */
+let seenSupported = false;
+let toastTimer = 0;
+const canSeen = () => capability === 'ready' && seenSupported;
+const RESTART = 'This console server was started before dismissals existed. Restart crew console, then try again.';
+/** Visible in either view and either panel, unlike the conversation's own error line. */
+function notify(text) {
+  const toast = el('toast');
+  toast.textContent = text; toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.hidden = true; }, 8000);
+}
 let queueScope = '';
 let nowKey = '';
 let panelDrag = null;
@@ -978,7 +991,7 @@ function renderQueueView() {
   el('wire-in').classList.toggle('cw-live', after.length > 0);
   root.querySelectorAll('[data-order]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.order === state.order)));
   const old = staleEntries();
-  el('dismiss-old').hidden = !old.length || capability !== 'ready';
+  el('dismiss-old').hidden = !old.length || !canSeen();
   setText(el('dismiss-old'), 'Dismiss ' + old.length + ' older than a day');
   const now = el('queue-now');
   if (!cur) {
@@ -1008,7 +1021,7 @@ function renderQueueView() {
   const ready = state.node === cur.nodeId && capability === 'ready';
   setHtml(el('now-actions'), (cur.kind === 'fault' && !cur.runId && ready ? '<button type="button" class="cw-go" data-action="resume">Resume session</button>' : '')
     + (cur.kind === 'fault' && member?.managed && ready ? '<button type="button" class="cw-go" data-child-action="resume">Resume member</button><button type="button" class="cw-stop" data-child-action="stop">Stop member</button>' : '')
-    + (!cur.request && capability === 'ready' ? '<button type="button" data-seen-mark="' + esc(entryMark(cur)) + '">Dismiss</button>' + (ownsOpenSession(cur.workstreamId) ? '' : '<button type="button" data-seen-hide="' + esc(cur.workstreamId) + '">Hide this stream</button>') : '')
+    + (!cur.request && canSeen() ? '<button type="button" data-seen-mark="' + esc(entryMark(cur)) + '">Dismiss</button>' + (ownsOpenSession(cur.workstreamId) ? '' : '<button type="button" data-seen-hide="' + esc(cur.workstreamId) + '">Hide this stream</button>') : '')
     + '<button type="button" data-open-node="' + esc(cur.nodeId) + '">Open on canvas</button>' + (after.length ? '<button type="button" class="cw-later" data-queue-later>Later</button>' : ''));
   renderQueueEvidence();
 }
@@ -1060,11 +1073,11 @@ function acceptSeen(next) {
 }
 /** Dismissals are stored by the console server, so they outlive this tab and this browser. */
 async function seenMutate(change) {
-  if (capability !== 'ready') return;
+  if (!canSeen()) { notify(capability === 'ready' ? RESTART : 'Console controls are unavailable. Reconnect, then try again.'); return; }
   try {
     acceptSeen((await api('/api/console/seen', { requestId: requestId(), ...change })).seen);
     renderSnapshot();
-  } catch (error) { setError('console-error', error.message); }
+  } catch (error) { notify(error.status === 404 ? RESTART : 'Could not save that: ' + error.message); }
 }
 async function dismissStale() {
   const marks = staleEntries().map(entryMark);
@@ -1084,13 +1097,13 @@ function renderSeenMenu() {
   el('hidden-label').hidden = !hidden.length;
   setHtml(el('hidden-streams'), hidden.map(w => '<button type="button" class="cw-stream" data-show-stream="' + esc(w.id) + '"><span class="cw-stream-name">' + esc(w.name) + '</span><span class="cw-stream-meta">' + esc(w.project + ' · ' + elapsed(w.updatedAt)) + '</span></button>').join(''));
   const count = dismissedEntries.filter(e => !seen.streams.has(e.workstreamId)).length;
-  el('seen-reset').hidden = !count || capability !== 'ready';
+  el('seen-reset').hidden = !count || !canSeen();
   setText(el('seen-reset'), 'Bring back ' + count + ' dismissed ' + (count === 1 ? 'item' : 'items'));
 }
 function renderSeenControls() {
   const n = node();
-  if (!n || capability !== 'ready') { setHtml(el('seen-controls'), ''); return; }
-  const open = queueEntries.find(e => e.nodeId === n.id && !e.request), gone = dismissedEntries.find(e => e.nodeId === n.id);
+  const open = n && queueEntries.find(e => e.nodeId === n.id && !e.request), gone = n && dismissedEntries.find(e => e.nodeId === n.id);
+  if (!n || !canSeen()) { setHtml(el('seen-controls'), n && open && capability === 'ready' ? '<p class="cw-source-note">' + esc(RESTART) + '</p>' : ''); return; }
   const hidden = seen.streams.has(n.workstreamId);
   setHtml(el('seen-controls'), (open ? '<button type="button" class="cw-text-button" data-seen-mark="' + esc(entryMark(open)) + '">Mark as seen</button>' : '')
     + (gone && !hidden ? '<button type="button" class="cw-text-button" data-seen-unmark="' + esc(entryMark(gone)) + '">Seen · bring it back</button>' : '')
