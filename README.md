@@ -343,6 +343,7 @@ a later assignment replaces `result.md`. Idle retained names remain reserved unt
 
 - **`defaults`** are the per-role models used when routing is off or fails. A role you leave out
   falls back to your roster's first launchable model for it, then to the built-in default.
+  The console's launch form starts on the host of `defaults.advisor`.
 - **`args`** are appended to every child of that host. Codex children otherwise inherit your Codex
   config (approvals and sandbox). crew never adds bypass flags; put them here if you want them.
 Legacy `capacity` config is ignored without changing the user's config. Routing selects models;

@@ -90,7 +90,18 @@ test('manual leads can populate a missing roster but never claim an unavailable 
     writeJson(config, { leadModels: ['gpt-6-astra@high', 'opus@max'] });
     process.env.PATH = join(root, 'missing-bin');
     const catalog = consoleProviders();
-    assert.deepEqual(catalog.map(p => p.models.map(m => m.id)), [['gpt-6-astra'], ['opus']]);
+    assert.deepEqual(Object.fromEntries(catalog.map(p => [p.id, p.models.map(m => m.id)])), { codex: ['gpt-6-astra'], claude: ['opus'] });
     assert.ok(catalog.every(p => !p.available && p.reason?.includes('not installed')));
+  });
+});
+
+test('the root catalog lists the host of the default lead model first, so a new session starts there', async () => {
+  await fixture(({ config }) => {
+    // The fixture roster's first advisor is a Codex model, so with no explicit default Codex leads.
+    assert.deepEqual(consoleProviders().map(p => p.id), ['codex', 'claude']);
+    writeJson(config, { router: { enabled: false }, defaults: { advisor: 'claude-opus-5-5@high' } });
+    assert.deepEqual(consoleProviders().map(p => p.id), ['claude', 'codex']);
+    writeJson(config, { router: { enabled: false }, defaults: { advisor: 'gpt-6.1-sol@high' } });
+    assert.deepEqual(consoleProviders().map(p => p.id), ['codex', 'claude']);
   });
 });

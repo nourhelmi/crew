@@ -53,7 +53,10 @@ export function consoleProviders(): ConsoleProvider[] {
   });
   let roster: ReturnType<typeof loadRoster>;
   try { roster = loadRoster(); } catch { roster = undefined; }
-  return (['codex', 'claude'] as const).map(host => {
+  // The launch form selects the first available host, so the host of the default lead model comes first.
+  let lead: string | undefined;
+  try { lead = parseModel(loadConfig().defaults.advisor).host; } catch { lead = undefined; }
+  return (lead === 'claude' ? ['claude', 'codex'] as const : ['codex', 'claude'] as const).map(host => {
     const models = new Map<string, { id: string; label: string; efforts: string[] }>();
     for (const entry of roster ?? []) {
       if (entry.enabled === false || !entry.model.startsWith(`${host}/`)) continue;
