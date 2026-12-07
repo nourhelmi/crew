@@ -27,6 +27,8 @@ export type QueueOrder = 'urgency' | 'oldest' | 'stream';
 export const SIZES: Record<FlowBox['kind'], [number, number]>;
 export function layoutFlow(nodes: DashboardNode[], workstreams: Workstream[], view?: FlowView): FlowLayout;
 export function edgePath(a: FlowBox, b: FlowBox): string;
+/** Comparator over ISO times: newest first, in five-minute steps. */
+export function newerFirst(a: string, b: string): number;
 export function buildQueue(nodes: DashboardNode[], sessions?: ConsoleSession[], requests?: ConsoleQueueItem[], workstreams?: Workstream[]): QueueEntry[];
 export function entryMark(entry: QueueEntry): string;
 export function splitSeen(entries: QueueEntry[], seen?: { entries?: Iterable<string>; streams?: Iterable<string> }): { open: QueueEntry[]; dismissed: QueueEntry[] };

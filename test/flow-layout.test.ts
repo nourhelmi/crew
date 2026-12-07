@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildQueue, edgePath, entryMark, layoutFlow, sortQueue, splitSeen } from '../web/flow-layout.js';
+import { buildQueue, edgePath, entryMark, layoutFlow, newerFirst, sortQueue, splitSeen } from '../web/flow-layout.js';
 import type { DashboardNode, Workstream } from '../src/dashboard-observe.ts';
 import type { ConsoleQueueItem, ConsoleSession } from '../src/console-types.ts';
 
@@ -84,4 +84,21 @@ test('entries carry their project, and dismissed faults leave the queue until th
   assert.deepEqual([hidden.open.map(i => i.nodeId), hidden.dismissed.length], [['a'], 3]);
   const later = buildQueue(nodes.map(n => n.id === 'dead' ? { ...n, updatedAt: '2026-01-02T10:00:00.000Z' } : n), [s], requests, streams);
   assert.deepEqual(splitSeen(later, { entries: [entryMark(queue[1]!)] }).dismissed, []);
+});
+
+test('members sit latest worked on first, a lead counts the latest work under it, and concurrent work does not reorder', () => {
+  const t = (minute: number) => `2026-01-01T10:${String(minute).padStart(2, '0')}:00.000Z`;
+  const nodes = [
+    node('r', 'r', undefined, { updatedAt: t(0) }),
+    node('old-lead', 'r', 'r', { role: 'advisor', updatedAt: t(1), createdAt: t(0) }), node('fresh-builder', 'r', 'old-lead', { updatedAt: t(50) }), node('stale-builder', 'r', 'old-lead', { updatedAt: t(2) }),
+    node('mid-lead', 'r', 'r', { role: 'advisor', updatedAt: t(30), createdAt: t(1) }),
+    node('quiet', 'r', 'r', { updatedAt: t(5) }),
+  ];
+  const rows = (list: DashboardNode[]) => { const flow = layoutFlow(list, [stream('r', 5)]); return [...flow.boxes].filter(([id, b]) => id !== 'you' && b.kind !== 'root').sort((a, b) => a[1].y - b[1].y).map(([id]) => id); };
+  // Leaves top to bottom, with each lead centred on its own: old-lead ranks by fresh-builder's 10:50.
+  assert.deepEqual(rows(nodes).filter(id => !id.endsWith('-lead') || id === 'mid-lead'), ['fresh-builder', 'stale-builder', 'mid-lead', 'quiet']);
+  assert.ok(newerFirst(t(50), t(2)) < 0 && newerFirst(t(2), t(50)) > 0);
+  // Two agents active inside the same five minutes tie, so the newer-created one stays first whichever wrote last.
+  const pair = (a: number, b: number) => rows([node('r', 'r'), node('first', 'r', 'r', { createdAt: t(2), updatedAt: `2026-01-01T10:21:${a}0.000Z` }), node('second', 'r', 'r', { createdAt: t(1), updatedAt: `2026-01-01T10:21:${b}0.000Z` })]);
+  assert.deepEqual([pair(1, 5), pair(5, 1)], [['first', 'second'], ['first', 'second']]);
 });

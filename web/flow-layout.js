@@ -5,9 +5,16 @@ const X0 = 300, COLUMN = 272, ROW = 52, LANE_GAP = 20, TOP = 96;
 export const SIZES = { you: [104, 64], root: [196, 60], branch: [196, 54], leaf: [220, 42], summary: [452, 44] };
 const FAULTS = new Set(['failed', 'blocked', 'stalled']);
 const round = n => Math.round(n * 10) / 10;
+const STEP = 5 * 60_000;
+/**
+ * Sort order for "latest worked on first". Times are compared in five-minute steps, so agents
+ * working at the same moment tie and keep their places instead of swapping on every update.
+ */
+export const newerFirst = (a, b) => Math.floor((Date.parse(b) || 0) / STEP) - Math.floor((Date.parse(a) || 0) / STEP);
 
 /**
- * Lays every workstream out as a left-to-right tree in its own lane. A lane folds to its root
+ * Lays every workstream out as a left-to-right tree in its own lane, in the order given, with
+ * the members under each parent ordered latest worked on first. A lane folds to its root
  * plus one summary box when closed. `open` holds explicit choices; without one a lane is open,
  * or in focus mode open only while one of its members is in `hot`.
  */
@@ -30,7 +37,24 @@ export function layoutFlow(nodes, workstreams, view = {}) {
       while (p.id !== root.id && p.parentId && byId.has(p.parentId) && !walked.has(p.id)) { walked.add(p.id); p = byId.get(p.parentId); }
       parent.set(n.id, p.id === root.id ? n.parentId : root.id);
     }
-    const kids = id => list.filter(n => parent.get(n.id) === id);
+    const childrenOf = new Map();
+    for (const n of list) {
+      if (n.id === root.id) continue;
+      const p = parent.get(n.id);
+      if (!childrenOf.has(p)) childrenOf.set(p, []);
+      childrenOf.get(p).push(n);
+    }
+    // A lead is as recent as the latest work anywhere under it.
+    const latest = new Map();
+    const stamp = n => {
+      let at = n.updatedAt;
+      for (const k of childrenOf.get(n.id) ?? []) { const below = stamp(k); if (below > at) at = below; }
+      latest.set(n.id, at);
+      return at;
+    };
+    stamp(root);
+    for (const group of childrenOf.values()) group.sort((a, b) => newerFirst(latest.get(a.id), latest.get(b.id)) || (b.createdAt ?? '').localeCompare(a.createdAt ?? ''));
+    const kids = id => childrenOf.get(id) ?? [];
     const members = list.length - 1;
     const needs = list.some(n => n.id !== root.id && hot.has(n.id));
     const isOpen = members > 0 && (open[w.id] ?? (focus ? needs : true));

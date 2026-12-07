@@ -1,6 +1,6 @@
 // @ts-check
 import { renderProse, prettyOutput } from './stream-format.js';
-import { buildQueue, edgePath, entryMark, layoutFlow, sortQueue, splitSeen } from './flow-layout.js';
+import { buildQueue, edgePath, entryMark, layoutFlow, newerFirst, sortQueue, splitSeen } from './flow-layout.js';
 /** @typedef {import('../src/dashboard-observe.ts').DashboardSnapshot} Snapshot */
 /** @typedef {import('../src/dashboard-observe.ts').DashboardNode} Node */
 /** @typedef {import('../src/dashboard-observe.ts').DashboardDetail} Detail */
@@ -810,12 +810,11 @@ function toneOf(n) {
 
 function orderedStreams() {
   const q = state.query.toLowerCase();
-  const managed = (bootstrap?.sessions || []).map(s => s.rootNodeId);
-  const rank = w => { const i = managed.indexOf(w.id); return i < 0 ? managed.length : i; };
+  const born = new Map(snapshot.nodes.filter(n => n.id === n.workstreamId).map(n => [n.id, n.createdAt]));
   // A hidden stream comes back on its own only while one of its agents is halted on a request.
   const halted = new Set(queueEntries.filter(e => e.request).map(e => e.workstreamId));
   return snapshot.workstreams.filter(w => (!state.project || w.project === state.project) && (!seen.streams.has(w.id) || halted.has(w.id))).filter(w => !q || (w.name + ' ' + w.project).toLowerCase().includes(q) || snapshot.nodes.some(n => n.workstreamId === w.id && n.name.toLowerCase().includes(q)))
-    .slice().sort((a, b) => rank(a) - rank(b));
+    .slice().sort((a, b) => newerFirst(a.updatedAt, b.updatedAt) || (born.get(b.id) || '').localeCompare(born.get(a.id) || ''));
 }
 
 function renderFlow() {
