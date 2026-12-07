@@ -47,8 +47,8 @@ export function consoleFixture(): ConsoleCapture {
       { phase: 'reconnected', session, providerSessionId: 'provider-fixture', commands, commandReceipts },
     ],
     details: [{ phase: 'first', detail: first }, { phase: 'second', detail: second }, { phase: 'reconnected', detail: structuredClone(second) }],
-    streams: [{ connection: 1, update: { sessions: [session], queue: [], detail: structuredClone(first) } },
-      { connection: 2, update: { sessions: [session], queue: [], detail: structuredClone(second) } }],
+    streams: [{ connection: 1, update: { sessions: [session], queue: [], seen: { entries: [], streams: [] }, detail: structuredClone(first) } },
+      { connection: 2, update: { sessions: [session], queue: [], seen: { entries: [], streams: [] }, detail: structuredClone(second) } }],
   };
 }
 

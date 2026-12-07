@@ -377,6 +377,13 @@ The page has two views of the same work:
   place. `J` and `K` move through it. Accepting a submitted result stays the root's call, so
   results are not queued.
 
+A project filter in the header narrows both views to one project. Faults and host-only waits
+you will not act on can be dismissed: one at a time (`D` in the queue, or "Mark as seen" on
+the agent), everything older than a day in one click, or a whole external stream with "Hide
+this stream". Dismissals are console view state in `~/.crew/console/seen.json`; they change
+no run, and a new fault on the same run is raised again. Pending approvals and questions
+cannot be dismissed. The Sessions menu brings dismissed items and hidden streams back.
+
 | Action | Codex root | Claude root |
 | --- | --- | --- |
 | Message while idle | Starts a turn | Starts a turn |

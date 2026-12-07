@@ -6,9 +6,9 @@ import { fileURLToPath } from 'node:url';
 import { loadRoster } from './roster.ts';
 import { loadConfig, home, readJson, withLock, withLockAsync, writeJson } from './store.ts';
 import { hostEnv } from './spawn.ts';
-import { acceptIntent, appendConsoleChanges, consoleArgsHash, consoleDetail, consoleEvents, consoleRequests, consoleSessions, ConsoleError, directoryExists, intentHash, metaPath, publicSession, readMeta, readReceipt, readView, receiptPath, SAFE_CONSOLE_ID, sessionDir, supervisorAlive, writeView } from './console-store.ts';
+import { acceptIntent, appendConsoleChanges, consoleArgsHash, consoleDetail, consoleDir, consoleEvents, consoleRequests, consoleSessions, ConsoleError, directoryExists, intentHash, metaPath, publicSession, readMeta, readReceipt, readView, receiptPath, SAFE_CONSOLE_ID, sessionDir, supervisorAlive, writeView } from './console-store.ts';
 import type { ConsoleIntent, ConsoleMeta, ConsoleView } from './console-store.ts';
-import type { ConsoleAction, ConsoleAnswer, ConsoleBootstrap, ConsoleCapabilities, ConsoleConfiguration, ConsoleLaunch, ConsoleMessage, ConsoleMutation, ConsoleProvider, ConsoleQueueItem, ConsoleUpdate } from './console-types.ts';
+import type { ConsoleAction, ConsoleAnswer, ConsoleBootstrap, ConsoleCapabilities, ConsoleConfiguration, ConsoleLaunch, ConsoleMessage, ConsoleMutation, ConsoleProvider, ConsoleQueueItem, ConsoleSeen, ConsoleUpdate } from './console-types.ts';
 import type { ConsoleChildMutation } from './console-types.ts';
 import { belongsToRoot, childRun, consoleChildDetail, consoleTeam, ownedChild } from './console-children.ts';
 import type { RunMeta } from './types.ts';
@@ -204,7 +204,39 @@ export class ConsoleController {
     }
     return items;
   }
-  update(id?: string, run?: string): ConsoleUpdate { return { sessions: consoleSessions(this.root), queue: this.queue(), detail: id ? this.detail(id) ?? null : null,
+  private seenPath(): string { return join(consoleDir(this.root), 'seen.json'); }
+  seen(): ConsoleSeen {
+    const stored = readJson<{ entries?: Record<string, string>; streams?: Record<string, string> }>(this.seenPath());
+    return { entries: Object.keys(stored?.entries ?? {}), streams: Object.keys(stored?.streams ?? {}) };
+  }
+  /** Console view state only. A dismissed fault is still a fault in the run's own records. */
+  markSeen(input: unknown): ConsoleSeen {
+    const body = input && typeof input === 'object' && !Array.isArray(input) ? input as Record<string, unknown> : undefined;
+    if (!body) throw new ConsoleError('Send a JSON object.');
+    const keys = (name: string): string[] => {
+      const value = body[name];
+      if (value === undefined) return [];
+      if (!Array.isArray(value) || value.length > 1000 || value.some(k => typeof k !== 'string' || !k || k.length > 400)) throw new ConsoleError(`${name} must be a list of up to 1000 short keys.`);
+      return value as string[];
+    };
+    const mark = keys('mark'), unmark = keys('unmark'), hide = keys('hide'), show = keys('show');
+    return withLock(`console-seen-${createHash('sha256').update(this.root).digest('hex').slice(0, 16)}`, () => {
+      const stored = readJson<{ entries?: Record<string, string>; streams?: Record<string, string> }>(this.seenPath());
+      const at = new Date().toISOString();
+      const entries: Record<string, string> = body.reset === true ? {} : { ...stored?.entries };
+      const streams: Record<string, string> = { ...stored?.streams };
+      for (const key of mark) entries[key] = at;
+      for (const key of unmark) delete entries[key];
+      for (const key of hide) streams[key] = at;
+      for (const key of show) delete streams[key];
+      // A mark names one state at one moment and can never match a later one, so the newest few thousand are enough.
+      const recent = (marks: Record<string, string>) => Object.fromEntries(Object.entries(marks).sort((a, b) => b[1].localeCompare(a[1])).slice(0, 5000));
+      mkdirSync(consoleDir(this.root), { recursive: true, mode: 0o700 });
+      writeJson(this.seenPath(), { entries: recent(entries), streams: recent(streams) });
+      return this.seen();
+    });
+  }
+  update(id?: string, run?: string): ConsoleUpdate { return { sessions: consoleSessions(this.root), queue: this.queue(), seen: this.seen(), detail: id ? this.detail(id) ?? null : null,
     team: id ? this.team(id) ?? null : null, childDetail: id && run ? this.childDetail(id, run) ?? null : null }; }
   /** Called only after crew spawn reserves a routed child and its owned metadata. */
   async launchChild(run: RunMeta): Promise<void> {

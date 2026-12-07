@@ -86,7 +86,8 @@ export function edgePath(a, b) {
  * then members that can only be unblocked in their own host. Reviews are not listed: accepting a
  * result is the root's call, and the console has no accept endpoint.
  */
-export function buildQueue(nodes, sessions = [], requests = []) {
+export function buildQueue(nodes, sessions = [], requests = [], workstreams = []) {
+  const projects = new Map(workstreams.map(w => [w.id, w.project]));
   const bySession = new Map(sessions.map(s => [s.id, s]));
   const managedRoots = new Map(sessions.map(s => [s.rootNodeId, s]));
   const byId = new Map(nodes.map(n => [n.id, n]));
@@ -120,15 +121,30 @@ export function buildQueue(nodes, sessions = [], requests = []) {
       items.push({ ...base, id: `attention:${n.id}`, kind: 'attention', label: 'Needs its host', rank: 2, title: 'Waiting for an answer in its host app', since: n.waitingSince });
     }
   }
+  for (const item of items) item.project = projects.get(item.workstreamId) ?? '';
   return sortQueue(items, 'urgency');
 }
 
-/** `urgency` keeps requests, faults, then host-only waits, oldest first within each. */
+/** Names one entry in one state at one moment. A later fault or wait on the same run gets a new mark. */
+export const entryMark = entry => entry.id + '@' + entry.since;
+
+/**
+ * Splits what the person already dismissed from what still waits. Requests are never dismissed:
+ * an agent is halted on them until they are answered.
+ */
+export function splitSeen(entries, seen = {}) {
+  const marks = new Set(seen.entries ?? []), streams = new Set(seen.streams ?? []);
+  const open = [], dismissed = [];
+  for (const entry of entries) (!entry.request && (streams.has(entry.workstreamId) || marks.has(entryMark(entry))) ? dismissed : open).push(entry);
+  return { open, dismissed };
+}
+
+/** `urgency` keeps requests, faults, then host-only waits, oldest first within each. `stream` groups by project, then root. */
 export function sortQueue(items, order = 'urgency') {
   const time = i => Date.parse(i.since) || 0;
   const sorted = items.slice();
   if (order === 'oldest') sorted.sort((a, b) => time(a) - time(b));
-  else if (order === 'stream') sorted.sort((a, b) => a.stream.localeCompare(b.stream) || a.rank - b.rank || time(a) - time(b));
+  else if (order === 'stream') sorted.sort((a, b) => (a.project ?? '').localeCompare(b.project ?? '') || a.stream.localeCompare(b.stream) || a.rank - b.rank || time(a) - time(b));
   else sorted.sort((a, b) => a.rank - b.rank || time(a) - time(b));
   return sorted;
 }

@@ -1,6 +1,6 @@
 // @ts-check
 import { renderProse, prettyOutput } from './stream-format.js';
-import { buildQueue, edgePath, layoutFlow, sortQueue } from './flow-layout.js';
+import { buildQueue, edgePath, entryMark, layoutFlow, sortQueue, splitSeen } from './flow-layout.js';
 /** @typedef {import('../src/dashboard-observe.ts').DashboardSnapshot} Snapshot */
 /** @typedef {import('../src/dashboard-observe.ts').DashboardNode} Node */
 /** @typedef {import('../src/dashboard-observe.ts').DashboardDetail} Detail */
@@ -11,7 +11,7 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;',
 let snapshot = { nodes: [], workstreams: [], warnings: [] };
 /** @type {Detail | null} */
 let detail = null;
-const state = { stream: '', node: '', session: '', tab: ['output','activity','packet','result','messages'].includes(new URLSearchParams(location.search).get('view')) ? new URLSearchParams(location.search).get('view') : 'output', expanded: false, follow: true, query: '', conversationFollow: true, rawOutput: false, mode: 'canvas', focus: true, open: {}, panel: 'talk', order: 'urgency', entry: '' };
+const state = { stream: '', node: '', session: '', tab: ['output','activity','packet','result','messages'].includes(new URLSearchParams(location.search).get('view')) ? new URLSearchParams(location.search).get('view') : 'output', expanded: false, follow: true, query: '', conversationFollow: true, rawOutput: false, mode: 'canvas', focus: true, open: {}, panel: 'talk', order: 'urgency', entry: '', project: '' };
 let events;
 let detailHash = '';
 let snapshotHash = '';
@@ -21,7 +21,13 @@ let requestToReview = null;
 let queueItems = [];
 /** @type {import('./flow-layout.js').QueueEntry[]} */
 let queueEntries = [];
+/** Entries the person dismissed; kept so a node can show as seen and be brought back. */
+let dismissedEntries = [];
+let seen = { entries: new Set(), streams: new Set() };
 const asked = id => queueEntries.some(e => e.nodeId === id && e.request);
+const waitingIn = id => queueEntries.filter(e => e.workstreamId === id).length;
+const projectOf = id => snapshot.workstreams.find(w => w.id === id)?.project || '';
+const cwdProject = cwd => cwd.split('/').filter(Boolean).pop() || cwd;
 
 const node = () => snapshot.nodes.find(n => n.id === state.node);
 const group = () => snapshot.workstreams.find(w => w.id === state.stream);
@@ -34,8 +40,8 @@ const elapsed = at => {
   return m < 1 ? 'Just now' : m < 60 ? `${m}m ago` : m < 1440 ? `${Math.floor(m/60)}h ago` : `${Math.floor(m/1440)}d ago`;
 };
 const time = at => at && Number.isFinite(Date.parse(at)) ? new Date(at).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'}) : '';
-const status = n => asked(n.id) || team?.children.find(c=>c.runId===n.id)?.pendingRequests ? 'Needs your answer' : n.consoleState ? ({starting:'Starting',running:'Running',idle:'Idle',waiting:'Needs your answer',interrupted:'Interrupted',disconnected:'Disconnected',failed:'Failed',closed:'Closed'}[n.consoleState] || n.consoleState) : n.waitingSince ? 'Needs attention' : ({idle:n.assignment?.status === 'accepted' ? 'Idle · accepted' : n.assignment?.status === 'submitted' ? 'Idle · submitted' : 'Retained idle',running:'Running',done:'Result ready',blocked:'Blocked',failed:'Failed',stalled:'Stalled',stopped:'Stopped',untracked:'Root session'}[n.state] || n.state);
-const attention = n => asked(n.id) || team?.children.find(c=>c.runId===n.id)?.pendingRequests || n.waitingSince || ['blocked','failed','stalled'].includes(n.state);
+const status = n => asked(n.id) || team?.children.find(c=>c.runId===n.id)?.pendingRequests ? 'Needs your answer' : n.consoleState ? ({starting:'Starting',running:'Running',idle:'Idle',waiting:'Needs your answer',interrupted:'Interrupted',disconnected:'Disconnected',failed:'Failed',closed:'Closed'}[n.consoleState] || n.consoleState) : n.waitingSince ? (dismissedEntries.some(e=>e.nodeId===n.id) ? 'Seen' : 'Needs attention') : ({idle:n.assignment?.status === 'accepted' ? 'Idle · accepted' : n.assignment?.status === 'submitted' ? 'Idle · submitted' : 'Retained idle',running:'Running',done:'Result ready',blocked:'Blocked',failed:'Failed',stalled:'Stalled',stopped:'Stopped',untracked:'Root session'}[n.state] || n.state);
+const attention = n => queueEntries.some(e => e.nodeId === n.id) || team?.children.find(c=>c.runId===n.id)?.pendingRequests;
 const badge = n => `<span class="cw-status ${attention(n) ? 'attention' : n.state === 'running' ? '' : 'waiting'}"><span class="cw-dot"></span>${esc(status(n))}</span>`;
 const host = n => `<span class="cw-host ${n.host==='claude' ? 'claude' : ''}" aria-label="${esc(hostName(n.host))}">${n.host==='claude' ? '✳' : n.host==='codex' ? '›_' : 'o'}</span>`;
 
@@ -62,6 +68,7 @@ function connect() {
       const nextHash = JSON.stringify(update.snapshot);
       snapshot = update.snapshot;
       queueItems = update.console?.queue || [];
+      if (update.console?.seen) acceptSeen(update.console.seen);
       if (update.console && bootstrap) {
         bootstrap.sessions = update.console.sessions;
         const oldTeam=JSON.stringify(team);
@@ -104,14 +111,14 @@ function select(id, requestId) {
 function renderStreams() {
   const q=state.query.toLowerCase();
   const managedRoots=new Set(bootstrap?.sessions.map(s=>s.rootNodeId) || []);
-  const groups=snapshot.workstreams.filter(w=>!managedRoots.has(w.id)).filter(w=>!q || (w.name+' '+w.project).toLowerCase().includes(q) || snapshot.nodes.some(n=>n.workstreamId===w.id && n.name.toLowerCase().includes(q)));
-  el('workstreams').innerHTML=groups.length ? groups.map(w=>`<button type="button" class="cw-stream" data-stream="${esc(w.id)}" aria-pressed="${w.id===state.stream}"><span class="cw-stream-name">${esc(w.name)}</span><span class="cw-stream-meta ${w.attention?'cw-attn':''}"><span class="cw-dot"></span>${w.attention ? `${w.attention} need attention` : w.running ? `${w.running} recorded running` : `${w.runs} runs`} · ${esc(elapsed(w.updatedAt))}</span></button>`).join('') : '<p class="cw-sidebar-note">No matching workstreams.</p>';
+  const groups=snapshot.workstreams.filter(w=>!managedRoots.has(w.id) && !seen.streams.has(w.id) && (!state.project || w.project===state.project)).filter(w=>!q || (w.name+' '+w.project).toLowerCase().includes(q) || snapshot.nodes.some(n=>n.workstreamId===w.id && n.name.toLowerCase().includes(q)));
+  el('workstreams').innerHTML=groups.length ? groups.map(w=>`<button type="button" class="cw-stream" data-stream="${esc(w.id)}" aria-pressed="${w.id===state.stream}"><span class="cw-stream-name">${esc(w.name)}</span><span class="cw-stream-meta ${waitingIn(w.id)?'cw-attn':''}"><span class="cw-dot"></span>${esc(w.project)} · ${waitingIn(w.id) ? `${waitingIn(w.id)} need you` : w.running ? `${w.running} recorded running` : `${w.runs} runs`} · ${esc(elapsed(w.updatedAt))}</span></button>`).join('') : '<p class="cw-sidebar-note">No matching workstreams.</p>';
 }
 
 function nodeSummary(n) {
   const children=snapshot.nodes.filter(c=>c.parentId===n.id).length;
   const member=team?.children.find(c=>c.runId===n.id);
-  return n.role==='root' ? `${roleName(n)} · ${children} direct ${children===1?'member':'members'} · ${hostName(n.host)}` : n.status || `${hostName(n.host)} · ${member?.managed || n.consoleState?'Managed console connection':n.launcher==='herdr'?'Herdr pane':n.launcher==='bg'?'Background session':'Captured process'}`;
+  return n.role==='root' ? `${projectOf(n.workstreamId)} · ${roleName(n)} · ${children} direct ${children===1?'member':'members'} · ${hostName(n.host)}` : n.status || `${hostName(n.host)} · ${member?.managed || n.consoleState?'Managed console connection':n.launcher==='herdr'?'Herdr pane':n.launcher==='bg'?'Background session':'Captured process'}`;
 }
 
 function renderSnapshot() {
@@ -261,6 +268,7 @@ try { for (const item of JSON.parse(storage.get('pending', '[]'))) if (item?.bod
 const persistPending = () => storage.set('pending', JSON.stringify([...pending.values()].slice(-100)));
 state.mode = storage.get('mode', 'canvas') === 'queue' ? 'queue' : 'canvas';
 state.focus = storage.get('focus', '1') !== '0';
+state.project = storage.get('project', '');
 const requestId = () => crypto.randomUUID();
 const selectedSession = () => bootstrap?.sessions.find(s => s.id === state.session);
 const activeTurn = s => s && ['running','starting','waiting'].includes(s.state);
@@ -361,7 +369,7 @@ async function selectSession(id) {
 function renderSessions() {
   const active = document.activeElement?.dataset?.session;
   const q = state.query.toLowerCase();
-  const sessions = (bootstrap?.sessions || []).filter(s => !q || `${s.title} ${s.cwd} ${s.host}`.toLowerCase().includes(q));
+  const sessions = (bootstrap?.sessions || []).filter(s => !q || `${s.title} ${s.cwd} ${s.host}`.toLowerCase().includes(q)).filter(s => !state.project || cwdProject(s.cwd) === state.project);
   el('sessions').innerHTML = sessions.length ? sessions.map(s => `<button type="button" class="cw-stream" data-session="${esc(s.id)}" aria-pressed="${s.id === state.session}"><span class="cw-stream-name">${esc(s.title)}</span><span class="cw-stream-meta ${s.pendingRequests || s.error ? 'cw-attn' : ''}"><span class="cw-dot"></span>${esc(s.state)}${s.pendingRequests ? ` · ${s.pendingRequests} request${s.pendingRequests === 1 ? '' : 's'}` : ''} · ${esc(hostName(s.host))}</span></button>`).join('') : `<p class="cw-sidebar-note">${q ? 'No matching sessions.' : 'Your managed sessions will stay here.'}</p>`;
   if (active) [...el('sessions').querySelectorAll('button')].find(b => b.dataset.session === active)?.focus({preventScroll:true});
 }
@@ -755,6 +763,8 @@ let queueNumbers = new Map();
 let knownEntries = new Map();
 let clearedLog = [];
 let pickTried = '';
+let seenKey = '';
+let queueScope = '';
 let nowKey = '';
 let panelDrag = null;
 const changed = (e, k, v) => { const c = e.__c || (e.__c = {}); if (c[k] === v) return false; c[k] = v; return true; };
@@ -763,10 +773,14 @@ const setText = (e, text) => { if (changed(e, 'text', text)) e.textContent = tex
 const waited = at => { const e = elapsed(at); return e === 'Just now' ? '<1m' : e.replace(' ago', '').toLowerCase(); };
 
 function refreshQueue() {
-  const next = sortQueue(buildQueue(snapshot.nodes, bootstrap?.sessions || [], queueItems), state.order);
-  const ids = new Set(next.map(e => e.id));
-  // An entry that was here and is gone was cleared, here or in its host.
-  if (snapshot.nodes.length) for (const [id, e] of knownEntries) if (!ids.has(id)) clearedLog.unshift({ id, who: e.who, label: e.label, number: queueNumbers.get(id) || '' });
+  const split = splitSeen(buildQueue(snapshot.nodes, bootstrap?.sessions || [], queueItems, snapshot.workstreams), seen);
+  dismissedEntries = split.dismissed;
+  const next = sortQueue(state.project ? split.open.filter(e => e.project === state.project) : split.open, state.order);
+  const ids = new Set(next.map(e => e.id)), dismissed = new Set(split.dismissed.map(e => e.id));
+  // Changing the project filter empties the list without clearing anything.
+  if (queueScope !== state.project) { queueScope = state.project; knownEntries = new Map(); }
+  // An entry that was here and is gone was cleared, here or in its host, or dismissed.
+  if (snapshot.nodes.length) for (const [id, e] of knownEntries) if (!ids.has(id)) clearedLog.unshift({ id, who: e.who, label: e.label, number: queueNumbers.get(id) || '', how: dismissed.has(id) ? 'dismissed' : 'cleared' });
   clearedLog = clearedLog.slice(0, 30);
   knownEntries = new Map(next.map(e => [e.id, e]));
   queueEntries = next;
@@ -776,6 +790,7 @@ function refreshQueue() {
 function toneOf(n) {
   const entry = queueEntries.find(e => e.nodeId === n.id);
   if (entry) return entry.kind === 'fault' ? 'fault' : 'you';
+  if (dismissedEntries.some(e => e.nodeId === n.id)) return 'seen';
   if (FAULT_STATES.has(n.state) && n.consoleState !== 'closed') return 'fault';
   return (n.consoleState ? ['running','starting'].includes(n.consoleState) : n.state === 'running') ? 'run' : 'idle';
 }
@@ -784,7 +799,9 @@ function orderedStreams() {
   const q = state.query.toLowerCase();
   const managed = (bootstrap?.sessions || []).map(s => s.rootNodeId);
   const rank = w => { const i = managed.indexOf(w.id); return i < 0 ? managed.length : i; };
-  return snapshot.workstreams.filter(w => !q || (w.name + ' ' + w.project).toLowerCase().includes(q) || snapshot.nodes.some(n => n.workstreamId === w.id && n.name.toLowerCase().includes(q)))
+  // A hidden stream comes back on its own only while one of its agents is halted on a request.
+  const halted = new Set(queueEntries.filter(e => e.request).map(e => e.workstreamId));
+  return snapshot.workstreams.filter(w => (!state.project || w.project === state.project) && (!seen.streams.has(w.id) || halted.has(w.id))).filter(w => !q || (w.name + ' ' + w.project).toLowerCase().includes(q) || snapshot.nodes.some(n => n.workstreamId === w.id && n.name.toLowerCase().includes(q)))
     .slice().sort((a, b) => rank(a) - rank(b));
 }
 
@@ -936,12 +953,14 @@ const badgeHtml = e => '<span class="cw-badge' + (e.kind === 'fault' ? ' cw-faul
 function renderQueue() {
   const count = queueEntries.length;
   setText(el('queue-count'), count ? String(count) : '');
-  const working = snapshot.nodes.filter(n => toneOf(n) === 'run').length, streams = snapshot.workstreams.length;
+  const shown = new Set(orderedStreams().map(w => w.id));
+  const working = snapshot.nodes.filter(n => shown.has(n.workstreamId) && toneOf(n) === 'run').length, streams = shown.size;
   setText(el('sitrep'), snapshot.nodes.length
     ? (count ? count + (count === 1 ? ' thing is' : ' things are') + ' waiting on you' : 'Nothing is waiting on you') + ' · ' + working + ' working · ' + streams + (streams === 1 ? ' stream' : ' streams')
     : 'No Crew work yet. Start a session and it flows across this canvas.');
   setHtml(el('queue-rail'), '<strong>Queue</strong>' + (count ? queueEntries.map(e => '<button type="button" class="cw-rail-item" data-entry="' + esc(e.id) + '" aria-current="' + (e.nodeId === state.node) + '" aria-label="' + esc(e.label + ' from ' + e.who) + '">'
-    + badgeHtml(e) + '<span><b>' + esc(e.who) + '</b><small>' + esc(e.label.toLowerCase() + ' · ' + e.stream + ' · ' + waited(e.since)) + '</small></span></button>').join('') : '<span>Nothing is waiting on you.</span>'));
+    + badgeHtml(e) + '<span><b>' + esc(e.who) + '</b><small>' + esc(e.label.toLowerCase() + ' · ' + (e.project || e.stream) + ' · ' + waited(e.since)) + '</small></span></button>').join('') : '<span>Nothing is waiting on you.</span>'));
+  renderProjects(); renderSeenMenu(); renderSeenControls();
   if (state.mode === 'queue') renderQueueView();
 }
 
@@ -950,14 +969,17 @@ function renderQueueView() {
   const at = cur ? queueEntries.indexOf(cur) : -1;
   const after = cur ? queueEntries.slice(at + 1).concat(queueEntries.slice(0, at)) : [];
   setText(el('next-count'), after.length ? after.length + ' more' : '');
-  setHtml(el('up-next'), after.slice(0, 6).map(e => '<button type="button" class="cw-q-card" data-entry="' + esc(e.id) + '"><span>' + badgeHtml(e) + esc(e.label) + '<small>' + esc(waited(e.since)) + '</small></span><b>' + esc(e.title) + '</b><small>' + esc(e.who + ' · ' + e.stream) + '</small></button>').join('')
+  setHtml(el('up-next'), after.slice(0, 6).map(e => '<button type="button" class="cw-q-card" data-entry="' + esc(e.id) + '"><span>' + badgeHtml(e) + esc(e.label) + '<small>' + esc(waited(e.since)) + '</small></span><b>' + esc(e.title) + '</b><small>' + esc(e.who + ' · ' + [e.project, e.stream].filter(Boolean).join(' / ')) + '</small></button>').join('')
     || '<p class="cw-subtitle">Nothing else is waiting.</p>');
   setText(el('cleared-count'), String(clearedLog.length));
-  setHtml(el('cleared'), clearedLog.slice(0, 8).map(c => '<div class="cw-q-done"><span class="cw-badge">' + esc(c.number) + '</span><span><b>' + esc(c.who) + '</b><small>' + esc(c.label.toLowerCase()) + ' cleared</small></span></div>').join(''));
+  setHtml(el('cleared'), clearedLog.slice(0, 8).map(c => '<div class="cw-q-done"><span class="cw-badge">' + esc(c.number) + '</span><span><b>' + esc(c.who) + '</b><small>' + esc(c.label.toLowerCase() + ' ' + c.how) + '</small></span></div>').join(''));
   setText(el('cleared-note'), clearedLog.length ? 'Each one is already on its way back to its agent.' : 'What you clear lands here, newest first.');
   el('wire-out').classList.toggle('cw-live', clearedLog.length > 0);
   el('wire-in').classList.toggle('cw-live', after.length > 0);
   root.querySelectorAll('[data-order]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.order === state.order)));
+  const old = staleEntries();
+  el('dismiss-old').hidden = !old.length || capability !== 'ready';
+  setText(el('dismiss-old'), 'Dismiss ' + old.length + ' older than a day');
   const now = el('queue-now');
   if (!cur) {
     nowKey = '';
@@ -971,7 +993,7 @@ function renderQueueView() {
     const path = [];
     for (let p = snapshot.nodes.find(n => n.id === cur.nodeId), guard = 0; p && guard < 20; p = snapshot.nodes.find(n => n.id === p.parentId), guard++) path.unshift(p.name);
     now.__c = {};
-    now.innerHTML = '<article class="cw-now' + (cur.kind === 'fault' ? ' cw-fault' : '') + '"><div class="cw-now-head">' + badgeHtml(cur) + '<span>' + esc(cur.label) + '</span><span class="cw-tag">' + esc(cur.stream) + '</span><span class="cw-mono" id="now-age"></span></div>'
+    now.innerHTML = '<article class="cw-now' + (cur.kind === 'fault' ? ' cw-fault' : '') + '"><div class="cw-now-head">' + badgeHtml(cur) + '<span>' + esc(cur.label) + '</span><span class="cw-tag">' + esc(cur.project || cur.stream) + '</span><span class="cw-mono" id="now-age"></span></div>'
       + '<div class="cw-path"><span>You</span>' + path.map(name => '<i aria-hidden="true"></i><span>' + esc(name) + '</span>').join('') + '</div><h1>' + esc(cur.title) + '</h1><p id="now-copy"></p><div id="now-request"></div>'
       + '<div class="cw-evidence"><div>live output</div><pre id="now-evidence"></pre></div><div class="cw-now-actions" id="now-actions"></div></article>';
   }
@@ -986,6 +1008,7 @@ function renderQueueView() {
   const ready = state.node === cur.nodeId && capability === 'ready';
   setHtml(el('now-actions'), (cur.kind === 'fault' && !cur.runId && ready ? '<button type="button" class="cw-go" data-action="resume">Resume session</button>' : '')
     + (cur.kind === 'fault' && member?.managed && ready ? '<button type="button" class="cw-go" data-child-action="resume">Resume member</button><button type="button" class="cw-stop" data-child-action="stop">Stop member</button>' : '')
+    + (!cur.request && capability === 'ready' ? '<button type="button" data-seen-mark="' + esc(entryMark(cur)) + '">Dismiss</button>' + (ownsOpenSession(cur.workstreamId) ? '' : '<button type="button" data-seen-hide="' + esc(cur.workstreamId) + '">Hide this stream</button>') : '')
     + '<button type="button" data-open-node="' + esc(cur.nodeId) + '">Open on canvas</button>' + (after.length ? '<button type="button" class="cw-later" data-queue-later>Later</button>' : ''));
   renderQueueEvidence();
 }
@@ -1017,6 +1040,66 @@ root.addEventListener('click', event => {
   }
   else if (b.dataset.openNode) { state.mode = 'canvas'; applyMode(); pickNode(b.dataset.openNode); }
   else if (b.hasAttribute('data-queue-later')) stepQueue(1);
+  else if (b.dataset.seenMark) seenMutate({ mark: [b.dataset.seenMark] });
+  else if (b.dataset.seenUnmark) seenMutate({ unmark: [b.dataset.seenUnmark] });
+  else if (b.dataset.seenHide) seenMutate({ hide: [b.dataset.seenHide] });
+  else if (b.dataset.showStream) seenMutate({ show: [b.dataset.showStream] });
+  else if (b.id === 'seen-reset') seenMutate({ reset: true });
+  else if (b.id === 'dismiss-old') dismissStale();
+});
+
+const ownsOpenSession = id => !!bootstrap?.sessions.some(s => s.rootNodeId === id && s.state !== 'closed');
+/** Faults and host-only waits older than a day. Requests never go stale: an agent is halted on each. */
+const staleEntries = () => queueEntries.filter(e => !e.request && Date.now() - Date.parse(e.since) > 86_400_000);
+
+function acceptSeen(next) {
+  const key = JSON.stringify(next);
+  if (key === seenKey) return;
+  seenKey = key;
+  seen = { entries: new Set(next.entries), streams: new Set(next.streams) };
+}
+/** Dismissals are stored by the console server, so they outlive this tab and this browser. */
+async function seenMutate(change) {
+  if (capability !== 'ready') return;
+  try {
+    acceptSeen((await api('/api/console/seen', { requestId: requestId(), ...change })).seen);
+    renderSnapshot();
+  } catch (error) { setError('console-error', error.message); }
+}
+async function dismissStale() {
+  const marks = staleEntries().map(entryMark);
+  for (let i = 0; i < marks.length; i += 400) await seenMutate({ mark: marks.slice(i, i + 400) });
+}
+
+function renderProjects() {
+  const counts = new Map();
+  for (const w of snapshot.workstreams) counts.set(w.project, (counts.get(w.project) || 0) + 1);
+  const select = el('project-filter');
+  setHtml(select, '<option value="">All projects</option>' + [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([project, n]) => '<option value="' + esc(project) + '">' + esc(project) + ' · ' + n + '</option>').join(''));
+  if (select.value !== state.project) select.value = state.project;
+  select.hidden = counts.size < 2 && !state.project;
+}
+function renderSeenMenu() {
+  const hidden = snapshot.workstreams.filter(w => seen.streams.has(w.id));
+  el('hidden-label').hidden = !hidden.length;
+  setHtml(el('hidden-streams'), hidden.map(w => '<button type="button" class="cw-stream" data-show-stream="' + esc(w.id) + '"><span class="cw-stream-name">' + esc(w.name) + '</span><span class="cw-stream-meta">' + esc(w.project + ' · ' + elapsed(w.updatedAt)) + '</span></button>').join(''));
+  const count = dismissedEntries.filter(e => !seen.streams.has(e.workstreamId)).length;
+  el('seen-reset').hidden = !count || capability !== 'ready';
+  setText(el('seen-reset'), 'Bring back ' + count + ' dismissed ' + (count === 1 ? 'item' : 'items'));
+}
+function renderSeenControls() {
+  const n = node();
+  if (!n || capability !== 'ready') { setHtml(el('seen-controls'), ''); return; }
+  const open = queueEntries.find(e => e.nodeId === n.id && !e.request), gone = dismissedEntries.find(e => e.nodeId === n.id);
+  const hidden = seen.streams.has(n.workstreamId);
+  setHtml(el('seen-controls'), (open ? '<button type="button" class="cw-text-button" data-seen-mark="' + esc(entryMark(open)) + '">Mark as seen</button>' : '')
+    + (gone && !hidden ? '<button type="button" class="cw-text-button" data-seen-unmark="' + esc(entryMark(gone)) + '">Seen · bring it back</button>' : '')
+    + (n.role !== 'root' || ownsOpenSession(n.workstreamId) ? '' : hidden ? '<button type="button" class="cw-text-button" data-show-stream="' + esc(n.workstreamId) + '">Show this stream again</button>' : '<button type="button" class="cw-text-button" data-seen-hide="' + esc(n.workstreamId) + '">Hide this stream</button>'));
+}
+el('project-filter').addEventListener('change', event => {
+  state.project = event.target.value; state.entry = '';
+  storage.set('project', state.project);
+  renderSnapshot();
 });
 function stepQueue(dir) {
   if (queueEntries.length < 2) return;
@@ -1029,6 +1112,7 @@ document.addEventListener('keydown', event => {
   if (['INPUT','TEXTAREA','SELECT'].includes(event.target?.tagName)) return;
   if (event.key === 'j') { event.preventDefault(); stepQueue(1); }
   else if (event.key === 'k') { event.preventDefault(); stepQueue(-1); }
+  else if (event.key === 'd') { const cur = currentEntry(); if (cur && !cur.request) { event.preventDefault(); seenMutate({ mark: [entryMark(cur)] }); } }
 });
 el('panel-grip').addEventListener('pointerdown', event => {
   const panel = el('panel');

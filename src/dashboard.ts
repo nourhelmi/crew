@@ -46,7 +46,8 @@ export function createDashboardServer(observer = new DashboardObserver(), interv
       }
       const match = url.pathname.match(/^\/api\/console\/sessions(?:\/([A-Za-z0-9_-]{1,128})\/(messages|actions|answers))?$/);
       const childMatch = url.pathname.match(/^\/api\/console\/sessions\/([A-Za-z0-9_-]{1,128})\/children\/([A-Za-z0-9_-]{1,100})\/(actions|answers)$/);
-      if (!match && !childMatch) { json(404, { error: 'Not found', code: 'NOT_FOUND' }); return; }
+      const seen = url.pathname === '/api/console/seen';
+      if (!match && !childMatch && !seen) { json(404, { error: 'Not found', code: 'NOT_FOUND' }); return; }
       try {
         const chunks: Buffer[] = []; let size = 0;
         for await (const chunk of req) {
@@ -58,7 +59,7 @@ export function createDashboardServer(observer = new DashboardObserver(), interv
         try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
         catch { throw new ConsoleError('Send a valid JSON object.'); }
         const id = match?.[1]; const operation = match?.[2];
-        const result = childMatch ? childMatch[3] === 'actions' ? await controller.childAction(childMatch[1]!, childMatch[2]!, body) : await controller.childAnswer(childMatch[1]!, childMatch[2]!, body)
+        const result = seen ? { seen: controller.markSeen(body) } : childMatch ? childMatch[3] === 'actions' ? await controller.childAction(childMatch[1]!, childMatch[2]!, body) : await controller.childAnswer(childMatch[1]!, childMatch[2]!, body)
           : !id ? await controller.launch(body) : operation === 'messages' ? await controller.message(id, body)
           : operation === 'actions' ? await controller.action(id, body) : await controller.answer(id, body);
         json(200, result);

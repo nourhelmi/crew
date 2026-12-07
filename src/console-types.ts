@@ -110,11 +110,29 @@ export interface ConsoleQueueItem {
   request: ConsoleRequest;
 }
 
+/** What the person has dismissed in the console. View state only: it never changes a run, a session or mail. */
+export interface ConsoleSeen {
+  /** Queue entry marks, each naming one state at one moment, so a new fault on the same run is raised again. */
+  entries: string[];
+  /** Workstream root ids hidden from the canvas and the queue. */
+  streams: string[];
+}
+export interface ConsoleSeenChange {
+  requestId: string;
+  mark?: string[];
+  unmark?: string[];
+  hide?: string[];
+  show?: string[];
+  /** Forget every entry mark. Hidden streams stay hidden. */
+  reset?: boolean;
+}
+
 /** Appended to the existing dashboard SSE update. The observer remains read-only. */
 export interface ConsoleUpdate {
   sessions: ConsoleSession[];
   /** Every pending request across open roots and their managed members, in session order. */
   queue: ConsoleQueueItem[];
+  seen: ConsoleSeen;
   detail: ConsoleDetail | null;
   team?: ConsoleTeam | null;
   childDetail?: ConsoleChildDetail | null;

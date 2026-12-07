@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildQueue, edgePath, layoutFlow, sortQueue } from '../web/flow-layout.js';
+import { buildQueue, edgePath, entryMark, layoutFlow, sortQueue, splitSeen } from '../web/flow-layout.js';
 import type { DashboardNode, Workstream } from '../src/dashboard-observe.ts';
 import type { ConsoleQueueItem, ConsoleSession } from '../src/console-types.ts';
 
@@ -66,4 +66,22 @@ test('the queue lists answerable requests first, then faults, then host-only wai
   assert.equal(queue[3]!.sessionId, undefined);
   assert.deepEqual(sortQueue(queue, 'oldest').map(i => i.nodeId), ['ext1', broken.rootNodeId, 'core', 'dead']);
   assert.deepEqual(buildQueue(nodes).map(i => [i.kind, i.nodeId, i.sessionId]), [['fault', 'dead', undefined], ['attention', 'ext1', undefined], ['attention', 'core', undefined]]);
+});
+
+test('entries carry their project, and dismissed faults leave the queue until their state changes', () => {
+  const nodes = [node('a', 'a'), node('dead', 'a', 'a', { state: 'failed' }), node('b', 'b'), node('gone', 'b', 'b', { state: 'stalled' }), node('wait', 'b', 'b', { waitingSince: at })];
+  const streams = [{ ...stream('a', 1), project: 'crew' }, { ...stream('b', 2), project: 'site' }];
+  const s = session('one', { rootNodeId: 'a', pendingRequests: 1 });
+  const requests: ConsoleQueueItem[] = [{ sessionId: 'one', title: 'one', role: 'cos', host: 'claude', request: { id: 'q', kind: 'question', title: 'Which?', questions: [{ id: 'q1', question: 'Which?' }] } }];
+  const queue = buildQueue(nodes, [s], requests, streams);
+  assert.deepEqual(queue.map(i => [i.nodeId, i.project]), [['a', 'crew'], ['dead', 'crew'], ['gone', 'site'], ['wait', 'site']]);
+  assert.equal(entryMark(queue[1]!), `fault:dead:failed@${at}`);
+  assert.deepEqual(sortQueue(queue, 'stream').map(i => i.project), ['crew', 'crew', 'site', 'site']);
+
+  const marked = splitSeen(queue, { entries: new Set([entryMark(queue[1]!), entryMark(queue[0]!)]) });
+  assert.deepEqual([marked.open.map(i => i.nodeId), marked.dismissed.map(i => i.nodeId)], [['a', 'gone', 'wait'], ['dead']]);
+  const hidden = splitSeen(queue, { streams: ['a', 'b'] });
+  assert.deepEqual([hidden.open.map(i => i.nodeId), hidden.dismissed.length], [['a'], 3]);
+  const later = buildQueue(nodes.map(n => n.id === 'dead' ? { ...n, updatedAt: '2026-01-02T10:00:00.000Z' } : n), [s], requests, streams);
+  assert.deepEqual(splitSeen(later, { entries: [entryMark(queue[1]!)] }).dismissed, []);
 });
